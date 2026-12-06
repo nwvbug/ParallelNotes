@@ -259,6 +259,7 @@ fun SerializableElement.toCanvasElement(context: Context): CanvasElement {
                 text = textContent,
                 minX = minX, minY = minY,
                 displayWidth = w, displayHeight = h,
+                minHeight = textMinHeight ?: 0f,
                 picture = Picture()
             )
         }

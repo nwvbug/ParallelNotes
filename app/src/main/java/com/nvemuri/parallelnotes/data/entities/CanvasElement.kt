@@ -91,6 +91,9 @@ data class TextElement(
     override val minY: Float,
     val displayWidth: Float,
     val displayHeight: Float,
+    // Floor for the auto-measured height, so a new box opens as a roomy writing area instead
+    // of a single line. 0 for boxes created before this existed — they stay content-sized.
+    val minHeight: Float = 0f,
     override val picture: Picture = Picture(), // Compose handles rendering
 ) : CanvasElement {
     override val maxX: Float get() = minX + displayWidth
@@ -123,6 +126,7 @@ data class SerializableElement(
     val text: String? = null,
     val displayWidth: Float? = null,
     val displayHeight: Float? = null,
+    val textMinHeight: Float? = null,
     // Bounding box
     val minX: Float, val maxX: Float, val minY: Float, val maxY: Float
 )
@@ -156,6 +160,7 @@ fun CanvasElement.toSerializable(): SerializableElement {
             text = this.text,
             displayWidth = this.displayWidth,
             displayHeight = this.displayHeight,
+            textMinHeight = this.minHeight.takeIf { it > 0f },
             minX = this.minX, maxX = this.maxX, minY = this.minY, maxY = this.maxY
         )
         else -> throw IllegalArgumentException("Unknown element type")

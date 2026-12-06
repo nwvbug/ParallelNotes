@@ -103,6 +103,24 @@ import androidx.compose.foundation.verticalScroll
 import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isTertiaryPressed
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.constrainWidth
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.material.icons.automirrored.filled.FormatIndentDecrease
+import androidx.compose.material.icons.automirrored.filled.FormatIndentIncrease
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.FormatBold
+import androidx.compose.material.icons.filled.FormatItalic
+import androidx.compose.material.icons.filled.FormatListNumbered
+import androidx.compose.material.icons.filled.FormatStrikethrough
+import androidx.compose.material.icons.filled.Title
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -598,6 +616,10 @@ fun DrawingCanvas(
     val CHUNK_SIZE = 512
     // In-session text undo: how many typing bursts to retain, and the pause that ends one.
     val MAX_TEXT_EDIT_STEPS = 10
+    // Size of a newly created text box, in world units (the default zoom is ~0.5x, so roughly
+    // half this on screen). The height is a floor: the box still grows with its content.
+    val DEFAULT_TEXT_BOX_WIDTH = 1600f
+    val DEFAULT_TEXT_BOX_MIN_HEIGHT = 500f
     val TEXT_EDIT_BURST_PAUSE_MS = 1000L
     // Helper function for rebuilding chunks
     val rebuildTargetedChunks: (List<CanvasElement>, List<String>) -> Unit = { allElements, dirtyChunkKeys ->
@@ -743,10 +765,11 @@ fun DrawingCanvas(
             val centerWorldY = (canvasSize.height / 2f - viewportPan.y) / viewportScale
             val element = com.nvemuri.parallelnotes.data.entities.TextElement(
                 text = "Double tap to edit markdown...",
-                minX = centerWorldX - 400f,
-                minY = centerWorldY - 50f,
-                displayWidth = 800f,
-                displayHeight = 100f
+                minX = centerWorldX - DEFAULT_TEXT_BOX_WIDTH / 2f,
+                minY = centerWorldY - DEFAULT_TEXT_BOX_MIN_HEIGHT / 2f,
+                displayWidth = DEFAULT_TEXT_BOX_WIDTH,
+                displayHeight = DEFAULT_TEXT_BOX_MIN_HEIGHT,
+                minHeight = DEFAULT_TEXT_BOX_MIN_HEIGHT
             )
             canvasElements = canvasElements + element
             undoStack = undoStack + CanvasAction.AddElements(listOf(element))
@@ -777,7 +800,11 @@ fun DrawingCanvas(
 
     LaunchedEffect(loadedElements) {
         val isOwnEcho = loadedElements === lastPushedElements
-        if (!isOwnEcho && loadedElements.isNotEmpty() && canvasElements.isEmpty()) {
+        // Identity alone isn't enough: two pushes in quick succession (the sync effect and a
+        // keystroke) can echo back out of order, so an older list arrives after
+        // lastPushedElements has moved on. A real note load never happens with something
+        // selected or open, so an empty canvas with a live selection is always mid-edit.
+        if (!isOwnEcho && loadedElements.isNotEmpty() && canvasElements.isEmpty() && selectedElements.isEmpty()) {
             canvasElements = loadedElements
         }
     }
@@ -796,8 +823,21 @@ fun DrawingCanvas(
     // resize handles are drawn from — and the text itself. In world units, like displayWidth,
     // and applied identically to the editor and the idle view so the two measure the same.
     val textElementInsetPx = 24f
+    val textElementFontSize = 32.sp
 
     var editingTextElementId by remember { mutableStateOf<String?>(null) }
+
+    // Only one editor exists at a time, so one requester serves every box. Focusing on entry
+    // means the box is ready to type into straight away (and brings up the soft keyboard when
+    // no hardware keyboard is attached) instead of needing another tap inside it.
+    val textEditFocusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(editingTextElementId) {
+        if (editingTextElementId != null) {
+            // Let the BasicTextField compose and attach the requester first.
+            withFrameNanos { }
+            try { textEditFocusRequester.requestFocus() } catch (_: IllegalStateException) { }
+        }
+    }
 
     // The box's text as it stood when this editing session began. Typing is an activity:
     // without an undo entry for it, an undo straight after typing skipped over the edit and
@@ -847,6 +887,31 @@ fun DrawingCanvas(
         textEditLastKeystrokeAt = now
     }
 
+    // Apply a toolbar formatting action to the open text box. Each one is its own in-session
+    // undo step, unlike typing, which is grouped into bursts.
+    val applyTextFormatting: ((androidx.compose.ui.text.input.TextFieldValue) -> androidx.compose.ui.text.input.TextFieldValue) -> Unit = { op ->
+        val id = editingTextElementId
+        if (id != null) {
+            val old = editingTextValue
+            val new = op(old)
+            if (new.text != old.text || new.selection != old.selection) {
+                if (new.text != old.text && old.text != textEditSteps.lastOrNull() && old.text != textEditOriginal?.text) {
+                    textEditSteps = (textEditSteps + old.text).takeLast(MAX_TEXT_EDIT_STEPS)
+                }
+                textEditRedoSteps = emptyList()
+                textEditLastKeystrokeAt = System.currentTimeMillis()
+                editingTextValue = new
+                canvasElements = canvasElements.map { if (it.id == id && it is com.nvemuri.parallelnotes.data.entities.TextElement) it.copy(text = new.text) else it }
+                selectedElements = selectedElements.map { if (it.id == id && it is com.nvemuri.parallelnotes.data.entities.TextElement) it.copy(text = new.text) else it }
+                val pushed = canvasElements + selectedElements
+                lastPushedElements = pushed
+                viewModel.updateCurrentElements(pushed)
+            }
+            // Keep typing where you left off after pressing a button.
+            try { textEditFocusRequester.requestFocus() } catch (_: IllegalStateException) { }
+        }
+    }
+
     // Returns true when it consumed the gesture, so the caller leaves the canvas stack alone.
     val performTextEditUndo: () -> Boolean = {
         val original = textEditOriginal
@@ -891,7 +956,22 @@ fun DrawingCanvas(
             val after = (canvasElements + selectedElements)
                 .filterIsInstance<com.nvemuri.parallelnotes.data.entities.TextElement>()
                 .firstOrNull { it.id == before.id }
-            if (after != null && after.text != before.text) {
+            if (after != null && before.text.isBlank() && after.text.isBlank()) {
+                // A box opened (e.g. by a mouse click) and left without typing anything would
+                // otherwise linger as an invisible element. Drop it, along with the history
+                // entries that only concern it, so undo never resurrects an empty box.
+                canvasElements = canvasElements.filterNot { it.id == before.id }
+                selectedElements = selectedElements.filterNot { it.id == before.id }
+                fun onlyThisBox(els: List<CanvasElement>) = els.isNotEmpty() && els.all { it.id == before.id }
+                undoStack = undoStack.filterNot { action ->
+                    when (action) {
+                        is CanvasAction.AddElements -> onlyThisBox(action.elements)
+                        is CanvasAction.MoveElements -> onlyThisBox(action.elements)
+                        is CanvasAction.ResizeElements -> onlyThisBox(action.originalElements)
+                        else -> false
+                    }
+                }
+            } else if (after != null && after.text != before.text) {
                 undoStack = undoStack + CanvasAction.EditTextElement(before.id, before.text, after.text)
                 redoStack = emptyList()
             }
@@ -900,6 +980,47 @@ fun DrawingCanvas(
         textEditSteps = emptyList()
         textEditRedoSteps = emptyList()
         textEditLastKeystrokeAt = 0L
+    }
+
+    // Return a text box that's open for editing (lifted into selectedElements) to the canvas,
+    // before another box is opened. Text elements aren't rasterized, so no chunk work is
+    // needed. Lasso selections are left alone — the canvas handlers own those.
+    val releaseOpenTextBox: () -> Unit = {
+        if (selectedElements.isNotEmpty() && selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }) {
+            if (lassoTotalDx != 0f || lassoTotalDy != 0f) {
+                undoStack = undoStack + CanvasAction.MoveElements(selectedElements, lassoTotalDx, lassoTotalDy)
+                redoStack = emptyList()
+            }
+            canvasElements = canvasElements + selectedElements
+            selectedElements = emptyList()
+            lassoTotalDx = 0f
+            lassoTotalDy = 0f
+        }
+    }
+
+    // Create an empty text box with its first line at worldPos and open it for typing.
+    val spawnTextBoxAt: (Offset, Float) -> Unit = { worldPos, halfLinePx ->
+        releaseOpenTextBox()
+        commitTextEdit()
+        val element = com.nvemuri.parallelnotes.data.entities.TextElement(
+            text = "",
+            // Offset by the inset (and half a line) so the caret lands where the user clicked.
+            minX = worldPos.x - textElementInsetPx,
+            minY = worldPos.y - textElementInsetPx - halfLinePx,
+            displayWidth = DEFAULT_TEXT_BOX_WIDTH,
+            displayHeight = DEFAULT_TEXT_BOX_MIN_HEIGHT,
+            minHeight = DEFAULT_TEXT_BOX_MIN_HEIGHT
+        )
+        // Straight into edit mode: lifted into selectedElements like a double-tapped box.
+        selectedElements = listOf(element)
+        lassoPath = emptyList()
+        lassoTotalDx = 0f
+        lassoTotalDy = 0f
+        textEditOriginal = element
+        editingTextValue = androidx.compose.ui.text.input.TextFieldValue("")
+        editingTextElementId = element.id
+        undoStack = undoStack + CanvasAction.AddElements(listOf(element))
+        redoStack = emptyList()
     }
 
     val performUndo: () -> Unit = {
@@ -916,6 +1037,17 @@ fun DrawingCanvas(
                     action.elements.forEach { dirtyChunkKeys.addAll(getOverlappingChunkKeys(it.boundingBox, CHUNK_SIZE)) }
                     val actionIds = action.elements.map { it.id }.toSet()
                     canvasElements = canvasElements.filterNot { it.id in actionIds }
+                    // A freshly spawned text box is still open in edit mode, lifted into
+                    // selectedElements — take it out of there too and close the editor.
+                    if (selectedElements.any { it.id in actionIds }) {
+                        selectedElements = selectedElements.filterNot { it.id in actionIds }
+                    }
+                    if (editingTextElementId in actionIds) {
+                        textEditOriginal = null
+                        textEditSteps = emptyList()
+                        textEditRedoSteps = emptyList()
+                        editingTextElementId = null
+                    }
                     feedbackMessage = "Undo: Stroke"
                 }
                 is CanvasAction.RemoveElements -> {
@@ -1068,6 +1200,34 @@ fun DrawingCanvas(
                             commitTextEdit()
                             editingTextElementId = null
                         }
+                    }
+                }
+            }
+            .pointerInput(Unit) {
+                // External mouse / trackpad: a primary click on empty canvas opens a new text
+                // box at that spot, ready to type. (Clicks on an existing box are handled by
+                // the box itself and never reach here.) Trackpads report as PointerType.Mouse.
+                // Right/middle clicks are ignored; the primary button isn't required outright
+                // because some trackpads report tap-to-click with no button state.
+                //
+                // Listens on the Initial pass so it sees the selection state *before* the
+                // handlers below clear it on this same press, and never consumes anything.
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (down.type != PointerType.Mouse || currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed) return@awaitEachGesture
+                    // A click that dismisses a lasso selection should only dismiss it. An open
+                    // text box doesn't count: clicking away from one moves straight to a new one.
+                    val dismissingSelection = selectedElements.isNotEmpty() && editingTextElementId == null
+                    val slop = viewConfiguration.touchSlop
+                    var isClick = true
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if ((change.position - down.position).getDistance() > slop) isClick = false
+                        if (!change.pressed) break
+                    }
+                    if (isClick && !dismissingSelection) {
+                        spawnTextBoxAt(screenToWorld(down.position), textElementFontSize.toPx() / 2f)
                     }
                 }
             }
@@ -1912,7 +2072,7 @@ fun DrawingCanvas(
     // Shared by the editor and the idle view — text elements must measure identically in both.
     val textElementTextStyle = androidx.compose.ui.text.TextStyle(
         color = Color.Black,
-        fontSize = 32.sp,
+        fontSize = textElementFontSize,
         platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false)
     )
     val allTextElements = (canvasElements + selectedElements).filterIsInstance<com.nvemuri.parallelnotes.data.entities.TextElement>()
@@ -1934,11 +2094,49 @@ fun DrawingCanvas(
             val activeResize = resizingHandle != null && resizePreviewRect != null && resizeOriginalElements.any { it.id == textEl.id }
             val renderMinX = if (activeResize) resizePreviewRect!!.left else textEl.minX
             val renderWidth = if (activeResize) resizePreviewRect!!.width else textEl.displayWidth
+            val beginEdit: () -> Unit = {
+                // Opening one box straight from another ends the
+                // previous session, so it gets its own undo entry.
+                if (editingTextElementId != textEl.id) {
+                    // Without this the previous box was dropped from selectedElements below
+                    // without ever going back into canvasElements.
+                    if (selectedElements.none { it.id == textEl.id }) releaseOpenTextBox()
+                    commitTextEdit()
+                }
+                editingTextElementId = textEl.id
+                // Re-read the element instead of using the captured textEl. This
+                // block is keyed on the id alone, so Compose never restarts it as
+                // the text changes and textEl stays frozen at whatever it held on
+                // first composition — seeding the editor from it reopened every
+                // box showing its original placeholder text.
+                val live = (canvasElements + selectedElements)
+                    .filterIsInstance<com.nvemuri.parallelnotes.data.entities.TextElement>()
+                    .firstOrNull { it.id == textEl.id }
+                textEditOriginal = live
+                val liveText = live?.text ?: textEl.text
+                editingTextValue = androidx.compose.ui.text.input.TextFieldValue(
+                    liveText,
+                    androidx.compose.ui.text.TextRange(liveText.length)
+                )
+                // Move element into selectedElements so resize/drag handles appear
+                val current = canvasElements.firstOrNull { it.id == textEl.id }
+                if (current != null) {
+                    canvasElements = canvasElements.filterNot { it.id == current.id }
+                    selectedElements = listOf(current)
+                    lassoTotalDx = 0f
+                    lassoTotalDy = 0f
+                }
+            }
             Box(
                 modifier = Modifier
                     .offset { androidx.compose.ui.unit.IntOffset(renderMinX.toInt(), textEl.minY.toInt()) }
                     // requiredWidth (not width) so the box can exceed the screen-width
                     // constraint and stay in sync with the canvas-drawn selection bounds.
+                    // The Start-aligned unbounded wrap in front matters: on its own,
+                    // requiredWidth *centers* a box wider than the screen within that
+                    // constraint, shifting the text left of the selection rect by half the
+                    // overflow.
+                    .wrapContentWidth(align = Alignment.Start, unbounded = true)
                     .requiredWidth(with(density) { renderWidth.toDp() })
                     // Alignment.Top matters: wrapContentHeight defaults to CenterVertically.
                     // unbounded lets the *content* measure past the parent's max height, but
@@ -1949,6 +2147,9 @@ fun DrawingCanvas(
                     // overflow, leaving matching dead space at the bottom. Top-aligning pins
                     // the content's top to minY at any height.
                     .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                    // After wrapContentHeight so it floors the *content*, which is what
+                    // onSizeChanged measures and what displayHeight (the selection rect) tracks.
+                    .heightIn(min = with(density) { textEl.minHeight.toDp() })
                     .onSizeChanged { size ->
                         val newHeight = size.height.toFloat()
                         if (kotlin.math.abs(newHeight - textEl.displayHeight) > 1f) {
@@ -1958,36 +2159,18 @@ fun DrawingCanvas(
                         }
                     }
                     .pointerInput(textEl.id) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                // Double-tapping straight from one box into another ends the
-                                // previous session, so it gets its own undo entry.
-                                if (editingTextElementId != textEl.id) commitTextEdit()
-                                editingTextElementId = textEl.id
-                                // Re-read the element instead of using the captured textEl. This
-                                // block is keyed on the id alone, so Compose never restarts it as
-                                // the text changes and textEl stays frozen at whatever it held on
-                                // first composition — seeding the editor from it reopened every
-                                // box showing its original placeholder text.
-                                val live = (canvasElements + selectedElements)
-                                    .filterIsInstance<com.nvemuri.parallelnotes.data.entities.TextElement>()
-                                    .firstOrNull { it.id == textEl.id }
-                                textEditOriginal = live
-                                val liveText = live?.text ?: textEl.text
-                                editingTextValue = androidx.compose.ui.text.input.TextFieldValue(
-                                    liveText,
-                                    androidx.compose.ui.text.TextRange(liveText.length)
-                                )
-                                // Move element into selectedElements so resize/drag handles appear
-                                val current = canvasElements.firstOrNull { it.id == textEl.id }
-                                if (current != null) {
-                                    canvasElements = canvasElements.filterNot { it.id == current.id }
-                                    selectedElements = listOf(current)
-                                    lassoTotalDx = 0f
-                                    lassoTotalDy = 0f
-                                }
-                            }
-                        )
+                        detectTapGestures(onDoubleTap = { beginEdit() })
+                    }
+                    .pointerInput(textEl.id + "_mouse") {
+                        // A mouse / trackpad click edits the box directly — one click, like a
+                        // text editor. Fingers and stylus keep the double tap.
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (down.type != PointerType.Mouse || currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed) return@awaitEachGesture
+                            if (editingTextElementId == textEl.id) return@awaitEachGesture
+                            val up = waitForUpOrCancellation(PointerEventPass.Initial)
+                            if (up != null) beginEdit()
+                        }
                     }
             ) {
                 if (editingTextElementId == textEl.id) {
@@ -2000,11 +2183,21 @@ fun DrawingCanvas(
                             val updated = textEl.copy(text = processedValue.text)
                             canvasElements = canvasElements.map { if (it.id == textEl.id) updated else it }
                             selectedElements = selectedElements.map { if (it.id == textEl.id) updated else it }
-                            viewModel.updateCurrentElements(canvasElements + selectedElements)
+                            // Record the exact list pushed so its echo back through
+                            // loadedElements is recognised and ignored (see lastPushedElements).
+                            // Without that, editing the only box in a note — canvasElements is
+                            // empty while it's lifted — re-seeded a stale copy: a duplicate box.
+                            val pushed = canvasElements + selectedElements
+                            lastPushedElements = pushed
+                            viewModel.updateCurrentElements(pushed)
                         },
                         modifier = Modifier
                             .fillMaxWidth()
                             .wrapContentHeight(unbounded = true)
+                            // Fill the box's minimum height so tapping its empty lower area
+                            // still lands in the editor.
+                            .heightIn(min = with(density) { textEl.minHeight.toDp() })
+                            .focusRequester(textEditFocusRequester)
                             .background(Color.Transparent)
                             .padding(with(density) { textElementInsetPx.toDp() })
                             .onPreviewKeyEvent { event ->
@@ -2016,7 +2209,9 @@ fun DrawingCanvas(
                                         val updated = textEl.copy(text = newTextFieldValue.text)
                                         canvasElements = canvasElements.map { if (it.id == textEl.id) updated else it }
                                         selectedElements = selectedElements.map { if (it.id == textEl.id) updated else it }
-                                        viewModel.updateCurrentElements(canvasElements + selectedElements)
+                                        val pushed = canvasElements + selectedElements
+                                        lastPushedElements = pushed
+                                        viewModel.updateCurrentElements(pushed)
                                         return@onPreviewKeyEvent true
                                     }
                                 }
@@ -2040,35 +2235,91 @@ fun DrawingCanvas(
                     )
                 }
             }
+        }
+    }
 
-            // Pill drag handle — centered above the text box when in edit mode
-            if (textEl.id == editingTextElementId) {
-                // Sized for a fingertip, not a stylus tip — this is the only way to move an
-                // open text box, and at 80x24 it was easy to miss.
-                val pillWidthPx = 180f
-                val pillHeightPx = 56f
-                Box(
-                    modifier = Modifier
-                        .offset {
-                            androidx.compose.ui.unit.IntOffset(
-                                (textEl.minX + textEl.displayWidth / 2f - pillWidthPx / 2f).toInt(),
-                                (textEl.minY - pillHeightPx - 10f).toInt()
-                            )
-                        }
-                        .width(with(density) { pillWidthPx.toDp() })
-                        .height(with(density) { pillHeightPx.toDp() })
-                        .background(Color.DarkGray.copy(alpha = 0.7f), RoundedCornerShape(50))
-                        .pointerInput(textEl.id + "_drag") {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                selectedElements = selectedElements.map { el ->
-                                    if (el.id == textEl.id) el.translate(dragAmount.x, dragAmount.y) else el
-                                }
-                                lassoTotalDx += dragAmount.x
-                                lassoTotalDy += dragAmount.y
+    // Drag handle + formatting toolbar for the open text box. Drawn in *screen* space (outside
+    // the zoomed overlay above) so the buttons stay finger-sized at any zoom, and pinned just
+    // above the box's top-left corner, kept on screen.
+    val editingTextEl = selectedElements.firstOrNull { it.id == editingTextElementId }
+        as? com.nvemuri.parallelnotes.data.entities.TextElement
+    if (editingTextEl != null) {
+        val boxScreenLeft = editingTextEl.minX * viewportScale + viewportPan.x
+        val boxScreenTop = editingTextEl.minY * viewportScale + viewportPan.y
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.layout { measurable, constraints ->
+                val placeable = measurable.measure(androidx.compose.ui.unit.Constraints())
+                val gap = 8.dp.roundToPx()
+                val maxX = (constraints.maxWidth - placeable.width - gap).coerceAtLeast(gap)
+                val x = boxScreenLeft.roundToInt().coerceIn(gap, maxX)
+                val y = (boxScreenTop.roundToInt() - placeable.height - gap).coerceAtLeast(gap)
+                // Report a size that reaches the placed content, so it stays inside this
+                // node's bounds for hit testing. The empty area has no pointer input.
+                layout(
+                    constraints.constrainWidth(x + placeable.width),
+                    constraints.constrainHeight(y + placeable.height)
+                ) { placeable.place(x, y) }
+            }
+        ) {
+            // Pill drag handle — sized for a fingertip; this is the only way to move an open box.
+            Box(
+                modifier = Modifier
+                    .width(72.dp)
+                    .height(22.dp)
+                    .background(Color.DarkGray.copy(alpha = 0.7f), RoundedCornerShape(50))
+                    .pointerInput(editingTextEl.id + "_drag") {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            // The handle lives in screen space; the box moves in world space.
+                            val dx = dragAmount.x / viewportScale
+                            val dy = dragAmount.y / viewportScale
+                            val id = editingTextElementId
+                            selectedElements = selectedElements.map { el ->
+                                if (el.id == id) el.translate(dx, dy) else el
                             }
+                            lassoTotalDx += dx
+                            lassoTotalDy += dy
                         }
-                )
+                    }
+            )
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color.White,
+                shadowElevation = 4.dp,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color.LightGray)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    @Composable
+                    fun FormatButton(
+                        icon: androidx.compose.ui.graphics.vector.ImageVector,
+                        label: String,
+                        op: (androidx.compose.ui.text.input.TextFieldValue) -> androidx.compose.ui.text.input.TextFieldValue
+                    ) {
+                        IconButton(
+                            onClick = { applyTextFormatting(op) },
+                            // Never take focus from the text field, or the keyboard drops.
+                            modifier = Modifier
+                                .size(40.dp)
+                                .focusProperties { canFocus = false }
+                        ) {
+                            Icon(icon, contentDescription = label, tint = Color.Black)
+                        }
+                    }
+                    FormatButton(Icons.Filled.FormatBold, "Bold") { com.nvemuri.parallelnotes.utils.toggleInlineMarker(it, "**") }
+                    FormatButton(Icons.Filled.FormatItalic, "Italic") { com.nvemuri.parallelnotes.utils.toggleInlineMarker(it, "*") }
+                    FormatButton(Icons.Filled.FormatStrikethrough, "Strikethrough") { com.nvemuri.parallelnotes.utils.toggleInlineMarker(it, "~~") }
+                    FormatButton(Icons.Filled.Code, "Code") { com.nvemuri.parallelnotes.utils.toggleInlineMarker(it, "`") }
+                    FormatButton(Icons.Filled.Title, "Heading") { com.nvemuri.parallelnotes.utils.cycleHeading(it) }
+                    FormatButton(Icons.AutoMirrored.Filled.FormatListBulleted, "Bulleted list") { com.nvemuri.parallelnotes.utils.toggleBulletList(it) }
+                    FormatButton(Icons.Filled.FormatListNumbered, "Numbered list") { com.nvemuri.parallelnotes.utils.toggleNumberedList(it) }
+                    FormatButton(Icons.AutoMirrored.Filled.FormatIndentDecrease, "Outdent") { com.nvemuri.parallelnotes.utils.indentLines(it, outdent = true) }
+                    FormatButton(Icons.AutoMirrored.Filled.FormatIndentIncrease, "Indent") { com.nvemuri.parallelnotes.utils.indentLines(it, outdent = false) }
+                }
             }
         }
     }
