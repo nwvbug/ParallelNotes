@@ -31,7 +31,7 @@ sealed interface CanvasElement {
     fun translate(dx: Float, dy: Float): CanvasElement
 }
 
-data class Point(val offset: Offset, val pressure: Float)
+data class Point(val offset: Offset, val pressure: Float, val timestampMs: Long = 0L)
 
 
 
@@ -53,7 +53,7 @@ data class PenStroke(
 
     override fun translate(dx: Float, dy: Float): PenStroke {
         val translatePoint = { p: Point ->
-            Point(Offset(p.offset.x + dx, p.offset.y + dy), p.pressure)
+            Point(Offset(p.offset.x + dx, p.offset.y + dy), p.pressure, p.timestampMs)
         }
         return copy(
             rawPoints = rawPoints.map(translatePoint),

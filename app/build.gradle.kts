@@ -63,6 +63,8 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation("com.google.mlkit:digital-ink-recognition:18.1.0")
+    androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.7.3")
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     val room_version = "2.8.4"

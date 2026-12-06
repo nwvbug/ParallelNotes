@@ -59,6 +59,16 @@ class NoteViewModel(
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    // Set when a loaded note's elements are handed to the canvas, cleared by the canvas
+    // once it has rasterized them and drawn a frame. Kept separate from _isLoading so a
+    // save finishing mid-render can't drop the overlay early.
+    private val _isRenderingNote = MutableStateFlow(false)
+    val isRenderingNote: StateFlow<Boolean> = _isRenderingNote.asStateFlow()
+
+    fun onNoteRendered() {
+        _isRenderingNote.value = false
+    }
+
     private val _selectedImportantCategory = MutableStateFlow<ImportantCategoryEntity?>(null)
     val selectedImportantCategory: StateFlow<ImportantCategoryEntity?> = _selectedImportantCategory.asStateFlow()
 
@@ -102,6 +112,7 @@ class NoteViewModel(
 
     fun resetCurrentNote() {
         autosaveJob?.cancel()
+        _isRenderingNote.value = false
         currentNoteId = ""
         _currentElements.value = emptyList()
         _currentNoteTitle.value = "Untitled Note"
@@ -194,6 +205,7 @@ class NoteViewModel(
                             val serializableData = Json.decodeFromString<List<SerializableElement>>(jsonString)
                             serializableData.map { it.toCanvasElement(context) }
                         }
+                        if (rebuiltElements.isNotEmpty()) _isRenderingNote.value = true
                         _currentElements.value = rebuiltElements
                     }
                 } else {
@@ -255,6 +267,7 @@ class NoteViewModel(
     fun createNewNote(folder: String = "MyFolder") {
         currentNoteId = UUID.randomUUID().toString()
         _currentElements.value = emptyList()
+        _isRenderingNote.value = false
         _currentNoteTitle.value = "Untitled Note"
         _currentFolder.value = folder
         autosaveJob?.cancel()
@@ -482,8 +495,8 @@ class NoteViewModel(
                     color = android.graphics.Color.BLACK
                 }
 
-                // Draw in z-order so images and strokes layer correctly
-                elements.sortedBy { it.zIndex }.forEach { element ->
+                // Images always go beneath everything else; z-order applies within each group
+                elements.sortedWith(compareBy({ it !is ImageElement }, { it.zIndex })).forEach { element ->
                     when (element) {
                         is PenStroke -> {
                             paint.color = element.color.toArgb()

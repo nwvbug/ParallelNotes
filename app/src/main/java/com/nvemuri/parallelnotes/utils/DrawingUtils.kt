@@ -102,10 +102,12 @@ fun bezierSmoothStroke(rawPoints: List<Point>, steps: Int = 10): List<Point>{
         val startX = (p0.offset.x + p1.offset.x) / 2f
         val startY = (p0.offset.y + p1.offset.y) / 2f
         val startPressure = (p0.pressure + p1.pressure) / 2f
+        val startTimestamp = (p0.timestampMs + p1.timestampMs) / 2L
 
         val endX = (p1.offset.x + p2.offset.x) / 2f
         val endY = (p1.offset.y + p2.offset.y) / 2f
         val endPressure = (p1.pressure + p2.pressure) / 2f
+        val endTimestamp = (p1.timestampMs + p2.timestampMs) / 2L
 
         for (step in 0..steps){
             val t = step.toFloat() / steps
@@ -119,12 +121,13 @@ fun bezierSmoothStroke(rawPoints: List<Point>, steps: Int = 10): List<Point>{
                     (t * t * endY)
 
             val pressure = startPressure + (endPressure - startPressure) * t
+            val timestamp = startTimestamp + ((endTimestamp - startTimestamp) * t).toLong()
 
-            smoothPoints.add(Point(Offset(x, y), pressure))
+            smoothPoints.add(Point(Offset(x, y), pressure, timestamp))
         }
     }
     val lastPressure = (rawPoints[rawPoints.size-2].pressure + rawPoints[rawPoints.size-1].pressure)/2
-    val lastPoint = Point(rawPoints.last().offset, lastPressure)
+    val lastPoint = Point(rawPoints.last().offset, lastPressure, rawPoints.last().timestampMs)
     smoothPoints.add(lastPoint)
     return smoothPoints
 }

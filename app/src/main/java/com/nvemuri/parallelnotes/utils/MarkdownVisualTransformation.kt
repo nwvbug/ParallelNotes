@@ -16,8 +16,7 @@ import androidx.compose.ui.unit.sp
 
 private val BASE_FONT_SIZE = 32.sp
 
-// Heading multipliers matching Markwon's defaults (the library used for the rendered view),
-// so headers in edit mode size the same as when the box is rendered.
+// Heading multipliers matching the usual markdown defaults.
 private val HEADING_MULTIPLIERS = floatArrayOf(2.0f, 1.5f, 1.17f, 1.0f, 0.83f, 0.67f)
 
 // Markers (#, **, *, `, ~~) stay visible but are de-emphasized so they read as controls.
@@ -29,93 +28,105 @@ private val BULLET_GLYPHS = charArrayOf('•', '◦', '▪') // • ◦ ▪
 private const val INDENT_BASE_SP = 12f
 private const val INDENT_PER_LEVEL_SP = 24f
 
-class MarkdownVisualTransformation : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText {
-        val raw = text.text
-
-        // Build the displayed string by swapping leading list markers for bullet glyphs.
-        // Each swap is a single char for a single char, so length is preserved and the
-        // identity offset mapping stays valid (no cursor remapping needed).
-        val displayChars = raw.toCharArray()
-        val bulletLineRegex = Regex("^(\\s*)([-*+])(\\s)", RegexOption.MULTILINE)
-        bulletLineRegex.findAll(raw).forEach { match ->
-            val leadingSpaces = match.groupValues[1].length
-            val markerIndex = match.range.first + leadingSpaces
-            val depth = leadingSpaces / 2
-            displayChars[markerIndex] = BULLET_GLYPHS[depth.coerceIn(0, BULLET_GLYPHS.size - 1)]
-        }
-
-        val builder = AnnotatedString.Builder(String(displayChars))
-
-        // Bold: **text**
-        Regex("\\*\\*(.*?)\\*\\*").findAll(raw).forEach { match ->
-            builder.addStyle(SpanStyle(fontWeight = FontWeight.Bold), match.range.first, match.range.last + 1)
-            // Dim the surrounding ** markers.
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 2)
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last - 1, match.range.last + 1)
-        }
-
-        // Italic: *text* (avoid matching **)
-        Regex("(?<!\\*)\\*(?!\\*)(.*?)(?<!\\*)\\*(?!\\*)").findAll(raw).forEach { match ->
-            builder.addStyle(SpanStyle(fontStyle = FontStyle.Italic), match.range.first, match.range.last + 1)
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 1)
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last, match.range.last + 1)
-        }
-
-        // Strikethrough: ~~text~~
-        Regex("~~(.*?)~~").findAll(raw).forEach { match ->
-            builder.addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), match.range.first, match.range.last + 1)
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 2)
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last - 1, match.range.last + 1)
-        }
-
-        // Headers: # Header
-        Regex("^(#{1,6})\\s+(.*)", RegexOption.MULTILINE).findAll(raw).forEach { match ->
-            val level = match.groupValues[1].length
-            val size = BASE_FONT_SIZE * HEADING_MULTIPLIERS[level - 1]
-            builder.addStyle(SpanStyle(fontSize = size, fontWeight = FontWeight.Bold), match.range.first, match.range.last + 1)
-            // Dim and shrink the "# " prefix so it recedes behind the header text.
-            val contentStart = match.groups[2]?.range?.first ?: (match.range.first + level)
-            builder.addStyle(
-                SpanStyle(color = MARKER_COLOR, fontSize = BASE_FONT_SIZE, fontWeight = FontWeight.Normal),
-                match.range.first,
-                contentStart
-            )
-        }
-
-        // Inline code: `code`
-        Regex("`(.*?)`").findAll(raw).forEach { match ->
-            builder.addStyle(
-                SpanStyle(background = Color.LightGray.copy(alpha = 0.5f), color = Color.DarkGray),
-                match.range.first,
-                match.range.last + 1
-            )
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 1)
-            builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last, match.range.last + 1)
-        }
-
-        // Nested-bullet indentation: a per-line ParagraphStyle that steps in with depth,
-        // amplifying the otherwise tiny 2-space indent so it reads like the rendered list.
-        // Ranges are aligned to line boundaries (and disjoint) to avoid overlapping
-        // ParagraphStyle errors.
-        bulletLineRegex.findAll(raw).forEach { match ->
-            val depth = match.groupValues[1].length / 2
-            val lineStart = match.range.first
-            val newlineIdx = raw.indexOf('\n', startIndex = lineStart)
-            val lineEnd = if (newlineIdx == -1) raw.length else newlineIdx + 1
-            val indent = (INDENT_BASE_SP + depth * INDENT_PER_LEVEL_SP).sp
-            builder.addStyle(
-                ParagraphStyle(
-                    textIndent = TextIndent(firstLine = indent, restLine = indent),
-                    // Drop per-paragraph font padding; otherwise each bullet line adds
-                    // top+bottom padding and the list spreads out vertically vs. the rendered view.
-                    platformStyle = PlatformParagraphStyle(includeFontPadding = false)
-                ),
-                lineStart,
-                lineEnd
-            )
-        }
-
-        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+/**
+ * The single source of truth for how markdown looks in this app.
+ *
+ * Both the editor (via [MarkdownVisualTransformation]) and the idle/rendered text element
+ * draw this exact AnnotatedString, so the box looks identical whether or not it is being
+ * edited — and, because the glyphs are the same, so does its measured height.
+ *
+ * Offsets are preserved 1:1 with [raw]: markers stay in the string (dimmed) and list
+ * markers are swapped char-for-char, which is what lets the editor use an identity
+ * offset mapping.
+ */
+fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
+    // Build the displayed string by swapping leading list markers for bullet glyphs.
+    // Each swap is a single char for a single char, so length is preserved and the
+    // identity offset mapping stays valid (no cursor remapping needed).
+    val displayChars = raw.toCharArray()
+    val bulletLineRegex = Regex("^(\\s*)([-*+])(\\s)", RegexOption.MULTILINE)
+    bulletLineRegex.findAll(raw).forEach { match ->
+        val leadingSpaces = match.groupValues[1].length
+        val markerIndex = match.range.first + leadingSpaces
+        val depth = leadingSpaces / 2
+        displayChars[markerIndex] = BULLET_GLYPHS[depth.coerceIn(0, BULLET_GLYPHS.size - 1)]
     }
+
+    val builder = AnnotatedString.Builder(String(displayChars))
+
+    // Bold: **text**
+    Regex("\\*\\*(.*?)\\*\\*").findAll(raw).forEach { match ->
+        builder.addStyle(SpanStyle(fontWeight = FontWeight.Bold), match.range.first, match.range.last + 1)
+        // Dim the surrounding ** markers.
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 2)
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last - 1, match.range.last + 1)
+    }
+
+    // Italic: *text* (avoid matching **)
+    Regex("(?<!\\*)\\*(?!\\*)(.*?)(?<!\\*)\\*(?!\\*)").findAll(raw).forEach { match ->
+        builder.addStyle(SpanStyle(fontStyle = FontStyle.Italic), match.range.first, match.range.last + 1)
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 1)
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last, match.range.last + 1)
+    }
+
+    // Strikethrough: ~~text~~
+    Regex("~~(.*?)~~").findAll(raw).forEach { match ->
+        builder.addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), match.range.first, match.range.last + 1)
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 2)
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last - 1, match.range.last + 1)
+    }
+
+    // Headers: # Header
+    Regex("^(#{1,6})\\s+(.*)", RegexOption.MULTILINE).findAll(raw).forEach { match ->
+        val level = match.groupValues[1].length
+        val size = BASE_FONT_SIZE * HEADING_MULTIPLIERS[level - 1]
+        builder.addStyle(SpanStyle(fontSize = size, fontWeight = FontWeight.Bold), match.range.first, match.range.last + 1)
+        // Dim and shrink the "# " prefix so it recedes behind the header text.
+        val contentStart = match.groups[2]?.range?.first ?: (match.range.first + level)
+        builder.addStyle(
+            SpanStyle(color = MARKER_COLOR, fontSize = BASE_FONT_SIZE, fontWeight = FontWeight.Normal),
+            match.range.first,
+            contentStart
+        )
+    }
+
+    // Inline code: `code`
+    Regex("`(.*?)`").findAll(raw).forEach { match ->
+        builder.addStyle(
+            SpanStyle(background = Color.LightGray.copy(alpha = 0.5f), color = Color.DarkGray),
+            match.range.first,
+            match.range.last + 1
+        )
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.first, match.range.first + 1)
+        builder.addStyle(SpanStyle(color = MARKER_COLOR), match.range.last, match.range.last + 1)
+    }
+
+    // Nested-bullet indentation: a per-line ParagraphStyle that steps in with depth,
+    // amplifying the otherwise tiny 2-space indent so it reads like the rendered list.
+    // Ranges are aligned to line boundaries (and disjoint) to avoid overlapping
+    // ParagraphStyle errors.
+    bulletLineRegex.findAll(raw).forEach { match ->
+        val depth = match.groupValues[1].length / 2
+        val lineStart = match.range.first
+        val newlineIdx = raw.indexOf('\n', startIndex = lineStart)
+        val lineEnd = if (newlineIdx == -1) raw.length else newlineIdx + 1
+        val indent = (INDENT_BASE_SP + depth * INDENT_PER_LEVEL_SP).sp
+        builder.addStyle(
+            ParagraphStyle(
+                textIndent = TextIndent(firstLine = indent, restLine = indent),
+                // Drop per-paragraph font padding; otherwise each bullet line adds
+                // top+bottom padding and the list spreads out vertically vs. the rendered view.
+                platformStyle = PlatformParagraphStyle(includeFontPadding = false)
+            ),
+            lineStart,
+            lineEnd
+        )
+    }
+
+    return builder.toAnnotatedString()
+}
+
+class MarkdownVisualTransformation : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText =
+        TransformedText(buildMarkdownAnnotatedString(text.text), OffsetMapping.Identity)
 }

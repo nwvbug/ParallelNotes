@@ -27,6 +27,7 @@ enum class AppScreen {
 fun PenNoteApp(viewModel: NoteViewModel) {
     var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
     val isLoading by viewModel.isLoading.collectAsState()
+    val isRenderingNote by viewModel.isRenderingNote.collectAsState()
 
     Box(modifier = Modifier.fillMaxSize()) {
         androidx.compose.animation.Crossfade(targetState = currentScreen, label = "Screen Transition") { screen ->
@@ -51,7 +52,7 @@ fun PenNoteApp(viewModel: NoteViewModel) {
             }
         }
 
-        if (isLoading) {
+        if (isLoading || isRenderingNote) {
             // Full screen overlay to block interactions while loading
             Box(
                 modifier = Modifier
