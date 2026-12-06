@@ -121,6 +121,7 @@ import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.FormatListNumbered
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.Title
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -2076,6 +2077,7 @@ fun DrawingCanvas(
         platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false)
     )
     val allTextElements = (canvasElements + selectedElements).filterIsInstance<com.nvemuri.parallelnotes.data.entities.TextElement>()
+    val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
 
     Box(
         modifier = Modifier
@@ -2094,6 +2096,31 @@ fun DrawingCanvas(
             val activeResize = resizingHandle != null && resizePreviewRect != null && resizeOriginalElements.any { it.id == textEl.id }
             val renderMinX = if (activeResize) resizePreviewRect!!.left else textEl.minX
             val renderWidth = if (activeResize) resizePreviewRect!!.width else textEl.displayWidth
+
+            // A wrapped table row loses its column alignment, so the box widens to fit its
+            // widest table line. Grow-only, like the auto-managed height, so a hand-resized
+            // box is never shrunk. Measured in px, which is what world units are here.
+            val tableWidth = remember(textEl.text) {
+                textEl.text.lines()
+                    .filter { com.nvemuri.parallelnotes.utils.isTableLine(it) }
+                    .maxOfOrNull { line ->
+                        textMeasurer.measure(
+                            com.nvemuri.parallelnotes.utils.buildMarkdownAnnotatedString(line),
+                            textElementTextStyle,
+                            softWrap = false
+                        ).size.width
+                    }
+            }
+            LaunchedEffect(tableWidth) {
+                val needed = (tableWidth ?: return@LaunchedEffect) + 2 * textElementInsetPx + 8f
+                val current = (canvasElements + selectedElements).firstOrNull { it.id == textEl.id }
+                    as? com.nvemuri.parallelnotes.data.entities.TextElement ?: return@LaunchedEffect
+                if (needed > current.displayWidth) {
+                    val widened = current.copy(displayWidth = needed)
+                    canvasElements = canvasElements.map { if (it.id == widened.id) widened else it }
+                    selectedElements = selectedElements.map { if (it.id == widened.id) widened else it }
+                }
+            }
             val beginEdit: () -> Unit = {
                 // Opening one box straight from another ends the
                 // previous session, so it gets its own undo entry.
@@ -2202,7 +2229,9 @@ fun DrawingCanvas(
                             .padding(with(density) { textElementInsetPx.toDp() })
                             .onPreviewKeyEvent { event ->
                                 if (event.key == Key.Tab && event.type == KeyEventType.KeyDown) {
-                                    val newTextFieldValue = com.nvemuri.parallelnotes.utils.handleTabIndent(editingTextValue, event.isShiftPressed)
+                                    // In a table, Tab moves between cells instead of indenting.
+                                    val newTextFieldValue = com.nvemuri.parallelnotes.utils.moveToTableCell(editingTextValue, event.isShiftPressed)
+                                        ?: com.nvemuri.parallelnotes.utils.handleTabIndent(editingTextValue, event.isShiftPressed)
                                     if (newTextFieldValue != null) {
                                         recordTextEditCheckpoint(editingTextValue, newTextFieldValue)
                                         editingTextValue = newTextFieldValue
@@ -2317,8 +2346,20 @@ fun DrawingCanvas(
                     FormatButton(Icons.Filled.Title, "Heading") { com.nvemuri.parallelnotes.utils.cycleHeading(it) }
                     FormatButton(Icons.AutoMirrored.Filled.FormatListBulleted, "Bulleted list") { com.nvemuri.parallelnotes.utils.toggleBulletList(it) }
                     FormatButton(Icons.Filled.FormatListNumbered, "Numbered list") { com.nvemuri.parallelnotes.utils.toggleNumberedList(it) }
-                    FormatButton(Icons.AutoMirrored.Filled.FormatIndentDecrease, "Outdent") { com.nvemuri.parallelnotes.utils.indentLines(it, outdent = true) }
-                    FormatButton(Icons.AutoMirrored.Filled.FormatIndentIncrease, "Indent") { com.nvemuri.parallelnotes.utils.indentLines(it, outdent = false) }
+                    // In a table these step between cells — the soft keyboard has no Tab key.
+                    FormatButton(Icons.AutoMirrored.Filled.FormatIndentDecrease, "Outdent") {
+                        com.nvemuri.parallelnotes.utils.moveToTableCell(it, backwards = true)
+                            ?: com.nvemuri.parallelnotes.utils.indentLines(it, outdent = true)
+                    }
+                    FormatButton(Icons.AutoMirrored.Filled.FormatIndentIncrease, "Indent") {
+                        com.nvemuri.parallelnotes.utils.moveToTableCell(it, backwards = false)
+                            ?: com.nvemuri.parallelnotes.utils.indentLines(it, outdent = false)
+                    }
+                    // Inserts a table, or adds a row when the cursor is already in one.
+                    FormatButton(Icons.Filled.TableChart, "Table") {
+                        if (com.nvemuri.parallelnotes.utils.isInTable(it)) com.nvemuri.parallelnotes.utils.addTableRow(it) ?: it
+                        else com.nvemuri.parallelnotes.utils.insertTable(it)
+                    }
                 }
             }
         }

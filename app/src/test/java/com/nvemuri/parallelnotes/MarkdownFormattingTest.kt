@@ -83,3 +83,33 @@ class MarkdownFormattingTest {
     @Test fun indentMultipleLines() =
         assertEquals("x\n  [a\n  b]", r(indentLines(v("x\n[a\nb]"), outdent = false)))
 }
+
+class MarkdownRenumberTest {
+    private fun v(spec: String): TextFieldValue {
+        val caret = spec.indexOf('|')
+        return TextFieldValue(spec.removeRange(caret, caret + 1), TextRange(caret))
+    }
+    private fun r(value: TextFieldValue): String =
+        value.text.substring(0, value.selection.start) + "|" + value.text.substring(value.selection.start)
+
+    @Test fun indentRestartsSublistAtOne() =
+        assertEquals("1. a\n2. b\n  1. c|", r(indentLines(v("1. a\n2. b\n3. c|"), outdent = false)))
+
+    @Test fun indentContinuesExistingSublist() =
+        assertEquals("1. a\n  1. x\n  2. c|", r(indentLines(v("1. a\n  1. x\n2. c|"), outdent = false)))
+
+    @Test fun outdentContinuesParentList() =
+        assertEquals("1. a\n2. b\n  1. n\n3. |", r(indentLines(v("1. a\n2. b\n  1. n\n  2. |"), outdent = true)))
+
+    @Test fun followingItemsShiftUp() =
+        assertEquals("1. a\n  1. b|\n2. c\n3. d", r(indentLines(v("1. a\n2. b|\n3. c\n4. d"), outdent = false)))
+
+    @Test fun laterListAfterBlankLineUntouched() =
+        assertEquals("1. a\n  1. b|\n\n5. own start", r(indentLines(v("1. a\n2. b|\n\n5. own start"), outdent = false)))
+
+    @Test fun cursorFollowsWiderNumber() =
+        assertEquals("9. a\n10. b|", r(indentLines(v("9. a\n  1. b|"), outdent = true)))
+
+    @Test fun tabKeyRenumbers() =
+        assertEquals("1. a\n  1. b|", r(com.nvemuri.parallelnotes.utils.handleTabIndent(v("1. a\n2. b|"), false)!!))
+}

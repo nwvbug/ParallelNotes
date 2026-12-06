@@ -5,6 +5,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.PlatformParagraphStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
@@ -88,6 +89,28 @@ fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
             match.range.first,
             contentStart
         )
+    }
+
+    // Tables: monospace so padded cells line up, pipes and the separator row dimmed, header
+    // row bold. Bold doesn't change a monospace glyph's width, so alignment holds.
+    val tableLines = Regex("^\\s*\\|.*$", RegexOption.MULTILINE).findAll(raw).toList()
+    tableLines.forEachIndexed { i, match ->
+        val start = match.range.first
+        val end = match.range.last + 1
+        builder.addStyle(SpanStyle(fontFamily = FontFamily.Monospace), start, end)
+        val isSeparator = Regex("^\\s*\\|(\\s*:?-+:?\\s*\\|)+\\s*$").matches(match.value)
+        if (isSeparator) {
+            builder.addStyle(SpanStyle(color = MARKER_COLOR), start, end)
+        } else {
+            // A header is a row directly followed by the separator line.
+            val next = tableLines.getOrNull(i + 1)
+            val nextIsSeparator = next != null && next.range.first == end + 1 &&
+                Regex("^\\s*\\|(\\s*:?-+:?\\s*\\|)+\\s*$").matches(next.value)
+            if (nextIsSeparator) builder.addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
+            match.value.forEachIndexed { j, c ->
+                if (c == '|') builder.addStyle(SpanStyle(color = MARKER_COLOR), start + j, start + j + 1)
+            }
+        }
     }
 
     // Inline code: `code`

@@ -102,9 +102,79 @@ fun toggleNumberedList(value: TextFieldValue): TextFieldValue {
 
 /** Indent (or outdent) every selected line by two spaces — same step as the Tab key. */
 fun indentLines(value: TextFieldValue, outdent: Boolean): TextFieldValue =
-    transformLines(value) { _, line ->
-        if (outdent) line.removePrefix(if (line.startsWith("  ")) "  " else " ") else "  $line"
+    renumberListItems(
+        transformLines(value) { _, line ->
+            if (outdent) line.removePrefix(if (line.startsWith("  ")) "  " else " ") else "  $line"
+        }
+    )
+
+private val NUMBERED_ITEM = Regex("^(\\s*)(\\d+)\\.(\\s.*|)$")
+
+/**
+ * Fix the numbering of the selected list items and the items after them, Obsidian-style:
+ * an item takes the number after the previous item at its own indent level, so an item
+ * indented into a sublist restarts at 1 and one outdented back continues its parent list.
+ *
+ * Selected items with no earlier sibling become 1. Later items with no earlier sibling are
+ * left alone — they start a list of their own, possibly at a number the user chose. Stops
+ * at the first blank line after the selection.
+ */
+fun renumberListItems(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val lines = text.split('\n').toMutableList()
+    val firstSel = text.substring(0, value.selection.min).count { it == '\n' }
+    val lastSel = text.substring(0, value.selection.max).count { it == '\n' }
+
+    fun indentOf(line: String) = line.takeWhile { it == ' ' || it == '\t' }.length
+
+    // Number of the previous item at this line's level, or null if there's no such sibling.
+    fun previousSibling(i: Int): Long? {
+        val level = indentOf(lines[i])
+        for (j in i - 1 downTo 0) {
+            val line = lines[j]
+            if (line.isBlank()) return null
+            val indent = indentOf(line)
+            if (indent > level) continue
+            if (indent < level) return null
+            return NUMBERED_ITEM.matchEntire(line)?.groupValues?.get(2)?.toLongOrNull()
+        }
+        return null
     }
+
+    for (i in firstSel until lines.size) {
+        if (i > lastSel && lines[i].isBlank()) break
+        val m = NUMBERED_ITEM.matchEntire(lines[i]) ?: continue
+        val prev = previousSibling(i)
+        val number = when {
+            prev != null -> prev + 1
+            i <= lastSel -> 1L
+            else -> continue
+        }
+        lines[i] = m.groupValues[1] + number + "." + m.groupValues[3]
+    }
+    return withLines(value, lines)
+}
+
+/** Swap in [newLines] (same count as the text's lines), carrying the selection along. */
+private fun withLines(value: TextFieldValue, newLines: List<String>): TextFieldValue {
+    val oldLines = value.text.split('\n')
+    if (oldLines == newLines) return value
+    fun map(pos: Int): Int {
+        var oldStart = 0
+        var newStart = 0
+        for (i in oldLines.indices) {
+            if (pos <= oldStart + oldLines[i].length) {
+                val delta = newLines[i].length - oldLines[i].length
+                return newStart + (pos - oldStart + delta).coerceIn(0, newLines[i].length)
+            }
+            oldStart += oldLines[i].length + 1
+            newStart += newLines[i].length + 1
+        }
+        return newStart - 1
+    }
+    val sel = value.selection
+    return TextFieldValue(newLines.joinToString("\n"), TextRange(map(sel.start), map(sel.end)))
+}
 
 /** [start, end) of the full lines the selection touches (end excludes the final newline). */
 private fun lineSpan(value: TextFieldValue): Pair<Int, Int> {
