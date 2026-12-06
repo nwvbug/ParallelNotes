@@ -110,6 +110,19 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.layout.layout
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.material.icons.filled.FiberManualRecord
+import com.nvemuri.parallelnotes.audio.RecorderState
+import com.nvemuri.parallelnotes.audio.RecorderViewModel
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.material.icons.automirrored.filled.FormatIndentDecrease
@@ -160,7 +173,33 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
-    BackHandler { onNavigateHome() }
+    val context = LocalContext.current
+    // Lecture recorder (activity-scoped, so it survives rotation). Leaving the note stops and
+    // saves any recording in progress.
+    val recorder: RecorderViewModel = viewModel()
+    val recorderState by recorder.state.collectAsState()
+    val recorderElapsed by recorder.elapsedMs.collectAsState()
+    val recorderLevels by recorder.levels.collectAsState()
+    val lastRecording by recorder.lastSaved.collectAsState()
+    val recorderError by recorder.error.collectAsState()
+    var isRecorderOpen by remember { mutableStateOf(false) }
+    val isRecordingSession = recorderState != RecorderState.IDLE
+    val leaveNote = {
+        recorder.stop()
+        onNavigateHome()
+    }
+    BackHandler { leaveNote() }
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) recorder.start(viewModel.currentNoteId)
+        else Toast.makeText(context, "Microphone permission is needed to record", Toast.LENGTH_SHORT).show()
+    }
+    val startRecording = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            recorder.start(viewModel.currentNoteId)
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     var currentTool by remember { mutableStateOf(ActiveTool.DRAW)}
 
@@ -195,7 +234,6 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
     // More Options Menu
     var isMoreMenuOpen by remember { mutableStateOf(false) }
     var showColorToolbar by remember { mutableStateOf(true) }
-    val context = LocalContext.current
     // App-wide preference, kept in SharedPreferences so it survives restarts without touching Room
     val settingsPrefs = remember { context.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE) }
     var showRuledLines by remember { mutableStateOf(settingsPrefs.getBoolean(PREF_SHOW_RULED_LINES, true)) }
@@ -203,6 +241,25 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
         showRuledLines = enabled
         settingsPrefs.edit { putBoolean(PREF_SHOW_RULED_LINES, enabled) }
     }
+
+    // Left toolbar height, resizable by dragging its top/bottom edge. null = natural height
+    // (all tools visible). Stored in dp so it survives restarts; -1 means natural.
+    val density = LocalDensity.current
+    var toolbarMaxDp by remember {
+        mutableStateOf(settingsPrefs.getFloat(PREF_TOOLBAR_HEIGHT_DP, -1f).takeIf { it > 0f })
+    }
+    var toolbarHeightPx by remember { mutableIntStateOf(0) }
+    val toolScroll = rememberScrollState()
+    // Edges move with the finger while the toolbar stays centred, so its height changes by
+    // twice the drag. Clamped between one tool and the height of all of them.
+    fun resizeToolbar(growPx: Float) {
+        val contentPx = (toolbarHeightPx + toolScroll.maxValue).toFloat()
+        val currentPx = toolbarMaxDp?.let { with(density) { it.dp.toPx() } } ?: toolbarHeightPx.toFloat()
+        val minPx = with(density) { TOOLBAR_MIN_HEIGHT.toPx() }.coerceAtMost(contentPx)
+        val newPx = (currentPx + growPx).coerceIn(minPx, contentPx)
+        toolbarMaxDp = if (newPx >= contentPx) null else with(density) { newPx.toDp().value }
+    }
+    fun saveToolbarHeight() = settingsPrefs.edit { putFloat(PREF_TOOLBAR_HEIGHT_DP, toolbarMaxDp ?: -1f) }
 
     // Important Pen Menu
     var isImportantPenMenuOpen by remember { mutableStateOf(false) }
@@ -230,6 +287,21 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
             verticalArrangement = Arrangement.Center
         )
         {
+            if (isRecordingSession) {
+                RecordingPill(
+                    state = recorderState,
+                    elapsedMs = recorderElapsed,
+                    onClick = { isRecorderOpen = true },
+                    modifier = Modifier
+                        .padding(start = 16.dp)
+                        // Zero layout height, drawn above the column: the toolbar doesn't move
+                        // when recording starts.
+                        .layout { measurable, constraints ->
+                            val p = measurable.measure(constraints)
+                            layout(p.width, 0) { p.place(0, -p.height - 4.dp.roundToPx()) }
+                        }
+                )
+            }
 
             if (showColorToolbar) {
                 ColorToolbar(
@@ -246,15 +318,24 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
             Surface(
                 modifier = Modifier
 //                    .align(Alignment.CenterStart)
-                    .padding(16.dp),
+                    .padding(16.dp)
+                    .then(toolbarMaxDp?.let { Modifier.heightIn(max = it.dp) } ?: Modifier)
+                    .onSizeChanged { toolbarHeightPx = it.height },
                 shape = RoundedCornerShape(16.dp),
                 color = Color.White,
                 shadowElevation = 8.dp,
                 border = BorderStroke(3.dp, Color.Black)
 
             ) {
+              Column(
+                  modifier = Modifier.padding(horizontal = 12.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                ToolbarResizeHandle(onDrag = { dy -> resizeToolbar(-2 * dy) }, onDragEnd = { saveToolbarHeight() })
                 Column(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(toolScroll),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ){
@@ -365,6 +446,23 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                         )
                     }
 
+                    // Record button: black when idle, red during a recording (paused included)
+                    IconButton(
+                        onClick = { isRecorderOpen = !isRecorderOpen },
+                        modifier = Modifier.border(
+                            width = if (isRecorderOpen) 3.dp else 0.dp,
+                            color = if (isRecorderOpen) Color.Black else Color.Transparent,
+                            shape = CircleShape
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.FiberManualRecord,
+                            contentDescription = if (isRecordingSession) "Recording" else "Record",
+                            tint = if (isRecordingSession) RecordingRed else Color.Black,
+                            modifier = Modifier.padding(6.dp)
+                        )
+                    }
+
                     // NEW: More Options Button
                     IconButton(
                         onClick = { isMoreMenuOpen = !isMoreMenuOpen },
@@ -382,6 +480,8 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                     }
 
                 }
+                ToolbarResizeHandle(onDrag = { dy -> resizeToolbar(2 * dy) }, onDragEnd = { saveToolbarHeight() })
+              }
             }
 
         }
@@ -396,7 +496,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
             border = BorderStroke(3.dp, Color.Black)
         ) {
             IconButton(
-                onClick = { onNavigateHome() },
+                onClick = { leaveNote() },
                 modifier = Modifier.size(64.dp)
             ) {
                 Image(
@@ -463,6 +563,36 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
             ) {
                 ImportantPenMenu(viewModel = viewModel)
             }
+        }
+
+        if (isRecorderOpen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            isRecorderOpen = false
+                        }
+                    }
+            )
+            RecorderPanel(
+                state = recorderState,
+                elapsedMs = recorderElapsed,
+                levels = recorderLevels,
+                statusText = recorderError
+                    ?: lastRecording?.takeIf { recorderState == RecorderState.IDLE }
+                        ?.let { "Saved ${formatElapsed(it.durationMs)} recording" },
+                onRecord = { recorder.clearError(); startRecording() },
+                onPause = recorder::pause,
+                onResume = recorder::resume,
+                onStop = recorder::stop,
+                onClose = { isRecorderOpen = false },
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 105.dp)
+            )
         }
 
         if (isMoreMenuOpen) {
@@ -589,6 +719,32 @@ enum class ResizeHandle { TL, T, TR, L, R, BL, B, BR }
 
 private const val SETTINGS_PREFS = "settings"
 private const val PREF_SHOW_RULED_LINES = "show_ruled_lines"
+private const val PREF_TOOLBAR_HEIGHT_DP = "toolbar_height_dp"
+private val TOOLBAR_MIN_HEIGHT = 110.dp
+
+/** Grab strip on the left toolbar's top/bottom edge: drag to resize the toolbar. */
+@Composable
+private fun ToolbarResizeHandle(onDrag: (dy: Float) -> Unit, onDragEnd: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .width(48.dp)
+            .height(16.dp)
+            .semantics { contentDescription = "Resize toolbar" }
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(onDragEnd = onDragEnd) { change, dy ->
+                    change.consume()
+                    onDrag(dy)
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            Modifier
+                .size(width = 24.dp, height = 4.dp)
+                .background(Color(0xFFBDBDBD), RoundedCornerShape(2.dp))
+        )
+    }
+}
 
 // World-space distance between ruled lines (~100px apart at the default 0.5x zoom)
 private const val RULED_LINE_SPACING = 200f
@@ -1176,9 +1332,13 @@ fun DrawingCanvas(
                 activeChunks = builtChunks
                 cacheVersion++
             }
-            // Wait for the frame showing the chunks to actually be drawn before dropping the
-            // loading overlay: the first await lands on the frame that draws them, the second
-            // only resumes once that frame has finished.
+        }
+        // Wait for the frame showing the chunks to actually be drawn before dropping the
+        // loading overlay: the first await lands on the frame that draws them, the second
+        // only resumes once that frame has finished. This sits outside the build branch: an
+        // edit landing mid-wait (e.g. a table box widening itself on load) restarts the effect
+        // after the chunks exist, and skipping the signal then left the overlay up forever.
+        if (canvasElements.isNotEmpty()) {
             withFrameNanos { }
             withFrameNanos { }
             viewModel.onNoteRendered()

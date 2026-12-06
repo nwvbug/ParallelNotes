@@ -186,6 +186,11 @@ class NoteViewModel(
     }
 
     fun loadNote(noteId: String) {
+        // A second tap on the card while the note opens would reload it: the canvas has
+        // already drawn the first load, so nothing would clear isRenderingNote again and the
+        // loading overlay would never go away. Going home resets currentNoteId, so a real
+        // reopen still loads.
+        if (noteId == currentNoteId) return
         currentNoteId = noteId
         _currentElements.value = emptyList()
         _isLoading.value = true
