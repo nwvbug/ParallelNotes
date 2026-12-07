@@ -5,6 +5,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.PlatformParagraphStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -14,6 +15,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.unit.sp
+import com.nvemuri.parallelnotes.R
 
 private val BASE_FONT_SIZE = 32.sp
 
@@ -25,6 +27,18 @@ private val MARKER_COLOR = Color(0xFFB0B0B0)
 
 // Bullet glyphs per nesting depth, mirroring the rendered list style.
 private val BULLET_GLYPHS = charArrayOf('•', '◦', '▪') // • ◦ ▪
+
+/**
+ * Bundled monospace font for tables (JetBrains Mono NL, SIL OFL 1.1). The system "monospace"
+ * family can't be trusted: some OEMs (OnePlus, at least) map it to their proportional UI
+ * font, and then padded table cells stop lining up.
+ */
+val TableMonospace = FontFamily(
+    Font(R.font.jetbrains_mono_regular, FontWeight.Normal, FontStyle.Normal),
+    Font(R.font.jetbrains_mono_bold, FontWeight.Bold, FontStyle.Normal),
+    Font(R.font.jetbrains_mono_italic, FontWeight.Normal, FontStyle.Italic),
+    Font(R.font.jetbrains_mono_bold_italic, FontWeight.Bold, FontStyle.Italic),
+)
 
 private const val INDENT_BASE_SP = 12f
 private const val INDENT_PER_LEVEL_SP = 24f
@@ -97,7 +111,7 @@ fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
     tableLines.forEachIndexed { i, match ->
         val start = match.range.first
         val end = match.range.last + 1
-        builder.addStyle(SpanStyle(fontFamily = FontFamily.Monospace), start, end)
+        builder.addStyle(SpanStyle(fontFamily = TableMonospace), start, end)
         val isSeparator = Regex("^\\s*\\|(\\s*:?-+:?\\s*\\|)+\\s*$").matches(match.value)
         if (isSeparator) {
             builder.addStyle(SpanStyle(color = MARKER_COLOR), start, end)

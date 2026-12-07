@@ -66,6 +66,7 @@ import com.nvemuri.parallelnotes.data.entities.PenStyle
 import com.nvemuri.parallelnotes.utils.getOverlappingChunkKeys
 import com.nvemuri.parallelnotes.data.CanvasChunk
 import com.nvemuri.parallelnotes.utils.detectTransformAndMultiFingerTap
+import com.nvemuri.parallelnotes.utils.isFromMouseOrTouchpad
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -92,6 +93,8 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectDragGestures
 import com.nvemuri.parallelnotes.data.AppDatabase
@@ -149,6 +152,11 @@ import com.nvemuri.parallelnotes.data.entities.toSerializable
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Classic text selection menu, so AvoidingTextToolbar can keep it off the text box's
+        // format bar (the new menu's platform provider can't be wrapped from app code).
+        @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+        androidx.compose.foundation.ComposeFoundationFlags.isNewContextMenuEnabled = false
 
         // 1. Initialize the database
         val database = AppDatabase.getDatabase(applicationContext)
@@ -1005,6 +1013,11 @@ fun DrawingCanvas(
     // The open editor's value, hoisted out of the BasicTextField so undo/redo can drive it.
     // Only one box is editable at a time, so one slot is enough.
     var editingTextValue by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue("")) }
+    // The open box's format bar, so the system selection menu can be kept off it. See
+    // AvoidingTextToolbar. [0] the bar, [1] the root. Not state: only read when the menu is placed.
+    // The open box's value at the moment a format-bar button was pressed. Not state.
+    val formatPressSnapshot = remember { arrayOfNulls<androidx.compose.ui.text.input.TextFieldValue>(1) }
+    val formatToolbarCoords = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(2) }
 
     // While a box is open, undo walks back through recent typing bursts instead of throwing
     // the whole session away. A burst ends at a word boundary or a typing pause, so the ten
@@ -1046,10 +1059,11 @@ fun DrawingCanvas(
 
     // Apply a toolbar formatting action to the open text box. Each one is its own in-session
     // undo step, unlike typing, which is grouped into bursts.
-    val applyTextFormatting: ((androidx.compose.ui.text.input.TextFieldValue) -> androidx.compose.ui.text.input.TextFieldValue) -> Unit = { op ->
+    // [old] is normally editingTextValue; the format bar passes the value from when its button
+    // was pressed (see formatPressSnapshot).
+    val applyTextFormatting: (androidx.compose.ui.text.input.TextFieldValue, (androidx.compose.ui.text.input.TextFieldValue) -> androidx.compose.ui.text.input.TextFieldValue) -> Unit = { old, op ->
         val id = editingTextElementId
         if (id != null) {
-            val old = editingTextValue
             val new = op(old)
             if (new.text != old.text || new.selection != old.selection) {
                 if (new.text != old.text && old.text != textEditSteps.lastOrNull() && old.text != textEditOriginal?.text) {
@@ -1367,7 +1381,7 @@ fun DrawingCanvas(
             .pointerInput(Unit) {
                 // External mouse / trackpad: a primary click on empty canvas opens a new text
                 // box at that spot, ready to type. (Clicks on an existing box are handled by
-                // the box itself and never reach here.) Trackpads report as PointerType.Mouse.
+                // the box itself and never reach here.) Touchpads count too; see isFromMouseOrTouchpad.
                 // Right/middle clicks are ignored; the primary button isn't required outright
                 // because some trackpads report tap-to-click with no button state.
                 //
@@ -1375,10 +1389,10 @@ fun DrawingCanvas(
                 // handlers below clear it on this same press, and never consumes anything.
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    if (down.type != PointerType.Mouse || currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed) return@awaitEachGesture
-                    // A click that dismisses a lasso selection should only dismiss it. An open
-                    // text box doesn't count: clicking away from one moves straight to a new one.
-                    val dismissingSelection = selectedElements.isNotEmpty() && editingTextElementId == null
+                    if (!currentEvent.isFromMouseOrTouchpad() || currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed) return@awaitEachGesture
+                    // A click that dismisses something — a lasso selection or an open text box —
+                    // should only dismiss it; a new box takes a second click.
+                    val dismissingSelection = selectedElements.isNotEmpty() || editingTextElementId != null
                     val slop = viewConfiguration.touchSlop
                     var isClick = true
                     while (true) {
@@ -2353,7 +2367,7 @@ fun DrawingCanvas(
                         // text editor. Fingers and stylus keep the double tap.
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            if (down.type != PointerType.Mouse || currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed) return@awaitEachGesture
+                            if (!currentEvent.isFromMouseOrTouchpad() || currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed) return@awaitEachGesture
                             if (editingTextElementId == textEl.id) return@awaitEachGesture
                             val up = waitForUpOrCancellation(PointerEventPass.Initial)
                             if (up != null) beginEdit()
@@ -2361,6 +2375,12 @@ fun DrawingCanvas(
                     }
             ) {
                 if (editingTextElementId == textEl.id) {
+                    // The system selection menu is told to stay clear of the format bar.
+                    val baseTextToolbar = androidx.compose.ui.platform.LocalTextToolbar.current
+                    val avoidingTextToolbar = remember(baseTextToolbar) {
+                        AvoidingTextToolbar(baseTextToolbar, root = { formatToolbarCoords[1] }, avoid = { formatToolbarCoords[0] })
+                    }
+                    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalTextToolbar provides avoidingTextToolbar) {
                     androidx.compose.foundation.text.BasicTextField(
                         value = editingTextValue,
                         onValueChange = { newValue ->
@@ -2409,6 +2429,7 @@ fun DrawingCanvas(
                         textStyle = textElementTextStyle,
                         visualTransformation = com.nvemuri.parallelnotes.utils.MarkdownVisualTransformation()
                     )
+                    }
                 } else {
                     // Idle rendering is the *same* AnnotatedString the editor shows, drawn with
                     // the same style and modifiers, so exiting edit mode changes nothing visually
@@ -2477,7 +2498,11 @@ fun DrawingCanvas(
                 shape = RoundedCornerShape(12.dp),
                 color = Color.White,
                 shadowElevation = 4.dp,
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color.LightGray)
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color.LightGray),
+                modifier = Modifier.onGloballyPositioned {
+                    formatToolbarCoords[0] = it
+                    formatToolbarCoords[1] = it.findRootCoordinates()
+                }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -2490,9 +2515,25 @@ fun DrawingCanvas(
                         op: (androidx.compose.ui.text.input.TextFieldValue) -> androidx.compose.ui.text.input.TextFieldValue
                     ) {
                         IconButton(
-                            onClick = { applyTextFormatting(op) },
+                            onClick = {
+                                // A mouse/trackpad press makes the text field collapse its
+                                // selection before the click lands; use the value as it was
+                                // when the button was pressed, if the text hasn't changed since.
+                                val pressed = formatPressSnapshot[0]
+                                formatPressSnapshot[0] = null
+                                applyTextFormatting(
+                                    pressed?.takeIf { it.text == editingTextValue.text } ?: editingTextValue,
+                                    op
+                                )
+                            },
                             // Never take focus from the text field, or the keyboard drops.
                             modifier = Modifier
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                        formatPressSnapshot[0] = editingTextValue
+                                    }
+                                }
                                 .size(40.dp)
                                 .focusProperties { canFocus = false }
                         ) {

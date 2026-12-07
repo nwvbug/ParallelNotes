@@ -1,7 +1,9 @@
 package com.nvemuri.parallelnotes.utils
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import android.view.InputDevice
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.unit.dp
@@ -129,3 +131,13 @@ suspend fun PointerInputScope.detectTransformAndMultiFingerTap(
         }
     }
 }
+
+/**
+ * True when this press came from a mouse or a laptop-style touchpad (e.g. a keyboard case's
+ * trackpad). Android's touchpad stack reports touchpad taps with a *finger* tool type —
+ * Compose sees PointerType.Touch — but a mouse input source, so the source is checked too.
+ * A touchscreen finger has SOURCE_TOUCHSCREEN and is not matched.
+ */
+fun PointerEvent.isFromMouseOrTouchpad(): Boolean =
+    changes.any { it.type == PointerType.Mouse } ||
+        motionEvent?.isFromSource(InputDevice.SOURCE_MOUSE) == true
