@@ -219,6 +219,55 @@ fun addTableRow(value: TextFieldValue): TextFieldValue? =
     }
 
 /**
+ * Add an empty column to the right of the cursor's cell, in every row (the separator row gets
+ * dashes), and put the cursor in the new cell. Returns null outside a table.
+ */
+fun addTableColumn(value: TextFieldValue): TextFieldValue? =
+    reformatTable(value, value.selection.start) { rows, r, cell, _ ->
+        val columns = rows.maxOf { it.cells.size }
+        val insertAt = (cell + 1).coerceAtMost(columns)
+        for (i in rows.indices) {
+            val row = rows[i]
+            // Pad short rows first so the new column lands at the same index in every row.
+            val cells = row.cells.toMutableList()
+            while (cells.size < columns) cells += ""
+            cells.add(insertAt, if (row.isSeparator) "---" else "")
+            rows[i] = Row(row.indent, cells, List(cells.size) { 0 }, List(cells.size) { 0 })
+        }
+        Target(r, insertAt, 0)
+    }
+
+/**
+ * Remove the cursor's column from every row and put the cursor in the cell that took its
+ * place (or the new last one). The last remaining column isn't removed. Returns null outside
+ * a table, or when there is only one column.
+ */
+fun deleteTableColumn(value: TextFieldValue): TextFieldValue? {
+    if (!isInTable(value)) return null
+    var removed = false
+    val result = reformatTable(value, value.selection.start) { rows, r, cell, _ ->
+        val columns = rows.maxOf { it.cells.size }
+        if (columns <= 1) return@reformatTable Target(r, cell, 0)
+        removed = true
+        for (i in rows.indices) {
+            val row = rows[i]
+            if (cell >= row.cells.size) continue
+            val cells = row.cells.toMutableList().apply { removeAt(cell) }
+            rows[i] = Row(row.indent, cells, List(cells.size) { 0 }, List(cells.size) { 0 })
+        }
+        Target(r, cell.coerceAtMost(columns - 2), 0)
+    }
+    return if (removed) result else null
+}
+
+/** The number of columns in the table under the cursor, or 0 outside a table. */
+fun tableColumnCount(value: TextFieldValue): Int {
+    val lines = value.text.split('\n')
+    val block = tableBlockAt(lines, lineIndexAt(value.text, value.selection.start)) ?: return 0
+    return (block.startLine..block.endLine).maxOf { parseRow(lines[it]).cells.size }
+}
+
+/**
  * Align a table the cursor just left (a pure cursor move: text unchanged), so tables tidy
  * themselves as you move on. Returns null when there's nothing to do.
  */

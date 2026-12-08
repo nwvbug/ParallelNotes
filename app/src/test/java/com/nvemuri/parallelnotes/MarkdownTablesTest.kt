@@ -2,12 +2,15 @@ package com.nvemuri.parallelnotes
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.nvemuri.parallelnotes.utils.addTableColumn
 import com.nvemuri.parallelnotes.utils.addTableRow
+import com.nvemuri.parallelnotes.utils.deleteTableColumn
 import com.nvemuri.parallelnotes.utils.alignTableOnLeave
 import com.nvemuri.parallelnotes.utils.handleMarkdownTextEdit
 import com.nvemuri.parallelnotes.utils.insertTable
 import com.nvemuri.parallelnotes.utils.isInTable
 import com.nvemuri.parallelnotes.utils.moveToTableCell
+import com.nvemuri.parallelnotes.utils.tableColumnCount
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -127,4 +130,44 @@ class MarkdownTablesTest {
     }
 
     @Test fun nonTableEnterUnchanged() = assertEquals("- a\n- ^", enter("- a^"))
+
+    @Test fun addColumnRightOfCursorInEveryRow() =
+        assertEquals(
+            "| a   | ^    | b   |\n| --- | --- | --- |\n| 1   |     | 2   |",
+            r(addTableColumn(v("| a^ | b |\n|---|---|\n| 1 | 2 |"))!!)
+        )
+
+    @Test fun addColumnFromLastCellAppends() =
+        assertEquals(
+            "| a   | b   | ^    |\n| --- | --- | --- |",
+            r(addTableColumn(v("| a | b^ |\n|---|---|"))!!)
+        )
+
+    @Test fun addColumnKeepsSeparatorAlignment() =
+        assertEquals(
+            "| a   | ^    |\n| :-- | --- |",
+            r(addTableColumn(v("| a^ |\n| :-- |"))!!)
+        )
+
+    @Test fun deleteColumnRemovesItFromEveryRow() =
+        assertEquals(
+            "| ^b   |\n| --- |\n| 2   |",
+            r(deleteTableColumn(v("| a^ | b |\n|---|---|\n| 1 | 2 |"))!!)
+        )
+
+    @Test fun deleteLastColumnMovesCursorLeft() =
+        assertEquals(
+            "| ^a   |\n| --- |",
+            r(deleteTableColumn(v("| a | b^ |\n|---|---|"))!!)
+        )
+
+    @Test fun deleteOnlyColumnIsRefused() = assertNull(deleteTableColumn(v("| a^ |\n|---|")))
+
+    @Test fun columnActionsOutsideTableAreNull() {
+        assertNull(addTableColumn(v("text^")))
+        assertNull(deleteTableColumn(v("text^")))
+        assertEquals(0, tableColumnCount(v("text^")))
+    }
+
+    @Test fun columnCountUsesWidestRow() = assertEquals(3, tableColumnCount(v("| a^ |\n| 1 | 2 | 3 |")))
 }

@@ -1013,11 +1013,14 @@ fun DrawingCanvas(
     // The open editor's value, hoisted out of the BasicTextField so undo/redo can drive it.
     // Only one box is editable at a time, so one slot is enough.
     var editingTextValue by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue("")) }
-    // The open box's format bar, so the system selection menu can be kept off it. See
-    // AvoidingTextToolbar. [0] the bar, [1] the root. Not state: only read when the menu is placed.
     // The open box's value at the moment a format-bar button was pressed. Not state.
     val formatPressSnapshot = remember { arrayOfNulls<androidx.compose.ui.text.input.TextFieldValue>(1) }
-    val formatToolbarCoords = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(2) }
+    // The open box's format bar: [0] the bar, [1] the window root, [2] the drag pill. Used to keep
+    // the system selection menu off the bar (AvoidingTextToolbar) and the stylus-on-text-box
+    // interception off the bar and pill. Not state: only read on demand.
+    val formatToolbarCoords = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(3) }
+    // The canvas's root box, which the format bar coordinates are compared against.
+    val canvasRootCoords = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
 
     // While a box is open, undo walks back through recent typing bursts instead of throwing
     // the whole session away. A burst ends at a word boundary or a typing pause, so the ten
@@ -1360,7 +1363,594 @@ fun DrawingCanvas(
     }
 
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // The pen / lasso / selection gesture, from its first down. It runs in two places: on the
+    // canvas (Main pass), and on the root box for a stylus that lands on a closed text box
+    // (Initial pass, consuming as it goes so the box never sees the pen). That second path is
+    // what lets you draw, erase and lasso on top of text boxes.
+    suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.canvasGesture(
+        down: androidx.compose.ui.input.pointer.PointerInputChange,
+        pass: PointerEventPass
+    ) {
+        // check if its a stylus and get pressure
+        val isStylus = down.type == PointerType.Stylus
+        val hasSelection = selectedElements.isNotEmpty()
+        // Drawing and lasso are both stylus-only. With nothing selected a finger has
+        // no job here at all — it pans the viewport instead (handled upstream).
+        // With a selection, a finger may still drag or resize it.
+        if (!isStylus && !hasSelection) return
+        val startPressure = down.pressure
+
+        // Streamline stuff (position)
+        var virtualBrush = screenToWorld(down.position)
+        val stringLength = removeJitterAmount
+
+        //streamline stuff (velocity)
+        var lastTime = down.uptimeMillis
+        var lastHardwarePos = screenToWorld(down.position)
+
+        val maxVelo = 5.0f // may need to be tweaked
+
+        // Cancel bounding box display when user starts drawing
+        if (currentTool == ActiveTool.IMPORTANT_PEN) {
+            boundingBoxJob?.cancel()
+            confirmedBoundingBox = null
+            confirmedCategoryColor = null
+        }
+
+        //make a single dot if just tapped
+        if ((currentTool == ActiveTool.DRAW || currentTool == ActiveTool.IMPORTANT_PEN) && !hasSelection) {
+            currentRawStroke = listOf(Point(screenToWorld(down.position), startPressure, down.uptimeMillis))
+
+        }
+
+        //determining what theyre doing if its lasso or there's an active selection to interact with
+        val isTextOnlySelection = selectedElements.isNotEmpty() && selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }
+        if (currentTool == ActiveTool.LASSO || hasSelection) {
+            // Check for resize handle hit (image-only selections, in screen space)
+            val allResizable = selectedElements.isNotEmpty() && selectedElements.all { it is ImageElement || it is com.nvemuri.parallelnotes.data.entities.TextElement }
+            val hitHandle: ResizeHandle? = if (allResizable) {
+                val selBounds = selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
+                    Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
+                }
+                val htl = toScreen(Offset(selBounds.left, selBounds.top))
+                val hbr = toScreen(Offset(selBounds.right, selBounds.bottom))
+                val isTextOnly = selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }
+                val handleMap = if (isTextOnly) mapOf(
+                    ResizeHandle.L to Offset(htl.x, (htl.y + hbr.y) / 2f),
+                    ResizeHandle.R to Offset(hbr.x, (htl.y + hbr.y) / 2f)
+                ) else mapOf(
+                    ResizeHandle.TL to htl,
+                    ResizeHandle.T  to Offset((htl.x + hbr.x) / 2f, htl.y),
+                    ResizeHandle.TR to Offset(hbr.x, htl.y),
+                    ResizeHandle.L  to Offset(htl.x, (htl.y + hbr.y) / 2f),
+                    ResizeHandle.R  to Offset(hbr.x, (htl.y + hbr.y) / 2f),
+                    ResizeHandle.BL to Offset(htl.x, hbr.y),
+                    ResizeHandle.B  to Offset((htl.x + hbr.x) / 2f, hbr.y),
+                    ResizeHandle.BR to hbr
+                )
+                handleMap.entries.firstOrNull { (_, pos) -> (down.position - pos).getDistance() < 30f }?.key
+            } else null
+
+            if (hitHandle != null) {
+                // Enter resize mode — decode bitmap now so we only do it once
+                resizingHandle = hitHandle
+                resizeOriginalElements = selectedElements.toList()
+                val firstElement = selectedElements.first()
+                if (firstElement is ImageElement) {
+                    resizeBitmap = BitmapFactory.decodeFile(File(context.filesDir, firstElement.imagePath).absolutePath)
+                } else {
+                    resizeBitmap = null
+                }
+                val selBounds = selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
+                    Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
+                }
+                resizePreviewRect = selBounds
+                resizeStartRect = selBounds
+                resizeStartPos = screenToWorld(down.position)
+            } else if (selectedElements.isNotEmpty() && !isTextOnlySelection && isPointInPolygon(virtualBrush, lassoPath)) {
+                // Check if they tapped inside an active selection for dragging
+                isDraggingSelection = true
+                dragLastPosition = virtualBrush
+            }
+        }
+        // clear lasso if they tapped outside regardless of what tool is selected
+        // (but not if we just started a resize gesture on a handle)
+        val isOutsideSelection = if (isTextOnlySelection) {
+            val sb = selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
+                Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
+            }
+            !sb.contains(virtualBrush)
+        } else {
+            !isPointInPolygon(virtualBrush, lassoPath)
+        }
+        if (resizingHandle == null && selectedElements.isNotEmpty() && isOutsideSelection) {
+
+            // tapped outside, commit ink back to the chunks
+            if (selectedElements.isNotEmpty()) {
+
+                selectedElements.forEach { element ->
+                    // Find the chunks this specific element overlaps
+                    val affectedKeys = getOverlappingChunkKeys(element.boundingBox, CHUNK_SIZE)
+
+                    // Fast append it to those chunks
+                    affectedKeys.forEach { key ->
+                        val chunk = activeChunks.getOrPut(key) {
+                            val parts = key.split(",")
+                            CanvasChunk(parts[0].toInt(), parts[1].toInt(), CHUNK_SIZE)
+                        }
+
+                        chunk.canvas.save()
+                        chunk.canvas.translate(-chunk.bounds.left + element.minX, -chunk.bounds.top + element.minY)
+                        chunk.canvas.drawPicture(element.picture)
+                        chunk.canvas.restore()
+                    }
+                }
+                cacheVersion++ // Trigger UI update
+
+                if (lassoTotalDx != 0f || lassoTotalDy != 0f) {
+                    undoStack = undoStack + CanvasAction.MoveElements(selectedElements, lassoTotalDx, lassoTotalDy)
+                    redoStack = emptyList()
+                    lassoTotalDx = 0f
+                    lassoTotalDy = 0f
+                }
+                canvasElements = canvasElements + selectedElements
+                commitTextEdit()
+                selectedElements = emptyList()
+                editingTextElementId = null
+            }
+            // Start a fresh lasso path
+            isDraggingSelection = false
+            if (currentTool == ActiveTool.LASSO){
+                lassoPath = listOf(virtualBrush)
+            } else {
+                lassoPath = emptyList()
+            }
+        }
+
+        // while pen is on screen
+        do {
+            val event: PointerEvent = awaitPointerEvent(pass)
+            val change = event.changes.first()
+
+            if (change.pressed) {
+                change.consume()
+                val stylusPos = screenToWorld(change.position) //position of actual pointer
+                if ((currentTool == ActiveTool.DRAW || currentTool == ActiveTool.IMPORTANT_PEN) && isStylus) {
+                    val movePressure = if (change.type == PointerType.Stylus) change.pressure else 1.0f
+
+                    val currentTime = change.uptimeMillis
+
+                    //streamline logic, velocity
+                    val dt = (currentTime - lastTime).toFloat()
+                    val hardwareDx = stylusPos.x - lastHardwarePos.x
+                    val hardwareDy = stylusPos.y - lastHardwarePos.y
+                    val hardwareDistance = sqrt((hardwareDx * hardwareDx) + (hardwareDy * hardwareDy))
+                    val velocity = if (dt > 0f) hardwareDistance / dt else 0f //instantaneous velocity of the pen
+                    val velocityScalar = (velocity / maxVelo).coerceIn(0.1f, 1.0f)
+
+                    val dynamicStringLength = stringLength * velocityScalar
+
+                    //streamline logic, position
+                    val dx = virtualBrush.x - stylusPos.x
+                    val dy = virtualBrush.y - stylusPos.y
+                    val distance = sqrt((dx * dx) + (dy * dy))
+
+                    if (distance > dynamicStringLength) {
+                        val newBrushX = stylusPos.x + (dx / distance) * dynamicStringLength
+                        val newBrushY = stylusPos.y + (dy / distance) * dynamicStringLength
+
+                        virtualBrush = Offset(newBrushX, newBrushY)
+
+                        // Only save the virtual brush's coordinates to the stroke array
+                        currentRawStroke = currentRawStroke + Point(
+                            virtualBrush,
+                            movePressure,
+                            currentTime
+                        )
+                    }
+                }
+                else if (currentTool == ActiveTool.ERASESTROKE && isStylus) {
+
+                    val eraserRadius = 50f
+                    // Create the bounding box for the eraser touch
+                    val touchRect = Rect(
+                        left = stylusPos.x - eraserRadius,
+                        top = stylusPos.y - eraserRadius,
+                        right = stylusPos.x + eraserRadius,
+                        bottom = stylusPos.y + eraserRadius
+                    )
+
+                    // 1. Find the elements the user just touched
+                    val toErase = canvasElements.filter { element ->
+                        // Fast bounding box check first
+                        if (!element.boundingBox.overlaps(touchRect)) return@filter false
+
+                        // check precisely if first is true
+                        when (element) {
+                            is PenStroke -> element.points.any {
+                                (it.offset - stylusPos).getDistance() < eraserRadius
+                            }
+                            is ImageElement -> false // images are deleted via long press only
+                            is com.nvemuri.parallelnotes.data.entities.TextElement -> false // same
+                        }
+                    }
+
+                    if (toErase.isNotEmpty()) {
+                        // Remove them from the main list immediately
+                        canvasElements = canvasElements.filterNot { it in toErase }
+                        undoStack = undoStack + CanvasAction.RemoveElements(toErase)
+                        redoStack = emptyList()
+
+                        // Notify ViewModel to remove from important strokes
+                        viewModel.removeImportantStrokes(toErase)
+
+                        // Figure out which chunks need to be redrawn
+                        val dirtyChunkKeys = mutableSetOf<String>()
+                        toErase.forEach { erasedElement ->
+                            dirtyChunkKeys.addAll(getOverlappingChunkKeys(erasedElement.boundingBox, CHUNK_SIZE))
+                        }
+
+                        // Trigger the targeted rebuild
+                        rebuildTargetedChunks(canvasElements, dirtyChunkKeys.toList())
+                    }
+
+                } else if (currentTool == ActiveTool.LASSO || selectedElements.isNotEmpty()) {
+                    if (resizingHandle != null) {
+                        // Delta-based resize: apply drag delta to the original rect captured at resize-start.
+                        // This prevents snapping when the touch lands slightly off the handle corner,
+                        // and allows the box to grow beyond any initial offset.
+                        val start = resizeStartRect ?: resizePreviewRect ?: selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
+                            Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
+                        }
+                        val dx = stylusPos.x - resizeStartPos.x
+                        val dy = stylusPos.y - resizeStartPos.y
+                        // A text box has to stay wider than its own inset or the text
+                        // gets no width at all and wraps one character per line.
+                        val isTextSel = selectedElements.isNotEmpty() &&
+                            selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }
+                        val minDim = if (isTextSel) textElementInsetPx * 2f + 60f else 20f
+                        resizePreviewRect = when (resizingHandle) {
+                            ResizeHandle.BR -> Rect(start.left, start.top, maxOf(start.left + minDim, start.right + dx), maxOf(start.top + minDim, start.bottom + dy))
+                            ResizeHandle.BL -> Rect(minOf(start.right - minDim, start.left + dx), start.top, start.right, maxOf(start.top + minDim, start.bottom + dy))
+                            ResizeHandle.TR -> Rect(start.left, minOf(start.bottom - minDim, start.top + dy), maxOf(start.left + minDim, start.right + dx), start.bottom)
+                            ResizeHandle.TL -> Rect(minOf(start.right - minDim, start.left + dx), minOf(start.bottom - minDim, start.top + dy), start.right, start.bottom)
+                            ResizeHandle.R  -> Rect(start.left, start.top, maxOf(start.left + minDim, start.right + dx), start.bottom)
+                            ResizeHandle.L  -> Rect(minOf(start.right - minDim, start.left + dx), start.top, start.right, start.bottom)
+                            ResizeHandle.B  -> Rect(start.left, start.top, start.right, maxOf(start.top + minDim, start.bottom + dy))
+                            ResizeHandle.T  -> Rect(start.left, minOf(start.bottom - minDim, start.top + dy), start.right, start.bottom)
+                            null -> start
+                        }
+                    } else if (isDraggingSelection) {
+                        // Calculate the distance moved since the last frame
+                        val dx = stylusPos.x - dragLastPosition.x
+                        val dy = stylusPos.y - dragLastPosition.y
+                        lassoTotalDx += dx
+                        lassoTotalDy += dy
+
+                        // Translate all selected strokes to new location
+                        selectedElements = selectedElements.map { element ->
+                            element.translate(dx, dy)
+                        }
+
+                        // Translate the lasso path so the lasso moves with the ink
+                        lassoPath = lassoPath.map { offset ->
+                            Offset(offset.x + dx, offset.y + dy)
+                        }
+
+                        dragLastPosition = stylusPos
+                    } else if (currentTool == ActiveTool.LASSO) {
+                        // Just drawing the lasso loop
+                        lassoPath = lassoPath + stylusPos
+                    }
+                }
+            }
+        } while (event.changes.any { it.pressed })
+
+        // Commit resize on pointer release — auto-commits element back to canvas so undo works cleanly
+        if (resizingHandle != null) {
+            val finalRect = resizePreviewRect
+            val bitmap = resizeBitmap
+            if (finalRect != null && finalRect.width > 0f && finalRect.height > 0f) {
+                val resized = resizeOriginalElements.map { el ->
+                    if (el is ImageElement && bitmap != null) {
+                        val newPicture = createImagePicture(bitmap, finalRect.width, finalRect.height)
+                        el.copy(minX = finalRect.left, minY = finalRect.top, displayWidth = finalRect.width, displayHeight = finalRect.height, picture = newPicture)
+                    } else if (el is com.nvemuri.parallelnotes.data.entities.TextElement) {
+                        // Height is auto-managed by content; only update position and width.
+                        el.copy(minX = finalRect.left, minY = el.minY, displayWidth = finalRect.width)
+                    } else el
+                }
+                // Auto-commit: put resized elements back into canvas and rebuild chunks
+                val dirtyKeys = mutableSetOf<String>()
+                resizeOriginalElements.forEach { dirtyKeys.addAll(getOverlappingChunkKeys(it.boundingBox, CHUNK_SIZE)) }
+                resized.forEach { dirtyKeys.addAll(getOverlappingChunkKeys(it.boundingBox, CHUNK_SIZE)) }
+                canvasElements = canvasElements + resized
+                commitTextEdit()
+                selectedElements = emptyList()
+                editingTextElementId = null
+                lassoPath = emptyList()
+                isDraggingSelection = false
+                lassoTotalDx = 0f
+                lassoTotalDy = 0f
+                rebuildTargetedChunks(canvasElements, dirtyKeys.toList())
+                undoStack = undoStack + CanvasAction.ResizeElements(resizeOriginalElements, resized)
+                redoStack = emptyList()
+            }
+            resizingHandle = null
+            resizeBitmap = null
+            resizePreviewRect = null
+            resizeOriginalElements = emptyList()
+            resizeStartRect = null
+            resizeStartPos = Offset.Zero
+        }
+
+        // FOR LASSO, CHECK IF THE USER CAPTURED ANYTHING
+        if (currentTool == ActiveTool.LASSO && lassoPath.isNotEmpty()) {
+            val newlySelected = mutableListOf<CanvasElement>()
+            val unselected = mutableListOf<CanvasElement>()
+
+            for (element in canvasElements) {
+                val isSelected = when (element) {
+                    is PenStroke -> element.points.any { isPointInPolygon(it.offset, lassoPath) }
+                    is ImageElement -> listOf(
+                        Offset(element.minX, element.minY),
+                        Offset(element.maxX, element.minY),
+                        Offset(element.maxX, element.maxY),
+                        Offset(element.minX, element.maxY),
+                        element.boundingBox.center
+                    ).any { isPointInPolygon(it, lassoPath) }
+                    is com.nvemuri.parallelnotes.data.entities.TextElement -> false
+                }
+
+                if (isSelected) {
+                    newlySelected.add(element)
+                } else {
+                    unselected.add(element)
+                }
+            }
+
+            selectedElements = selectedElements + newlySelected
+            canvasElements = unselected
+
+            // If we successfully picked something up, rebuild ONLY the chunks it came from
+            if (newlySelected.isNotEmpty()) {
+                val dirtyChunkKeys = mutableSetOf<String>()
+                newlySelected.forEach { pickedUpElement ->
+                    dirtyChunkKeys.addAll(getOverlappingChunkKeys(pickedUpElement.boundingBox, CHUNK_SIZE))
+                }
+
+                rebuildTargetedChunks(canvasElements, dirtyChunkKeys.toList())
+            }
+
+            if (selectedElements.isEmpty()){
+                lassoPath = emptyList()
+            }
+        }
+
+        // IF DRAW, ADD LAST STROKE TO COMPLETED
+        if ((currentTool == ActiveTool.DRAW || currentTool == ActiveTool.IMPORTANT_PEN) && currentRawStroke.isNotEmpty()) {
+            //Convert new strokes to pictures so they can be displayed and moved efficiently
+            //first find the size of the picture
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+
+            // Loop through all points to find the extreme edges
+            for (point in currentRawStroke) {
+                val x = point.offset.x
+                val y = point.offset.y
+
+                if (x < minX) minX = x
+                if (y < minY) minY = y
+                if (x > maxX) maxX = x
+                if (y > maxY) maxY = y
+            }
+
+            val strokePenStyle = if (currentTool == ActiveTool.IMPORTANT_PEN) PenStyle.SOLID else penStyle
+            val maxWidth = if (strokePenStyle == PenStyle.HIGHLIGHTER) thickness * 1.5f else thickness
+            val padding = maxWidth / 2f
+
+            minX -= padding
+            minY -= padding
+            maxX += padding
+            maxY += padding
+            val picture = Picture()
+            val width = (maxX - minX).toInt() + 1
+            val height = (maxY - minY).toInt() + 1
+            val nativeCanvas: NativeCanvas = picture.beginRecording(width, height)
+
+            //actually draw and take the picture
+            val actualColor = if (currentTool == ActiveTool.IMPORTANT_PEN) {
+                if (selectedImportantCategory != null) Color(selectedImportantCategory!!.colorArgb) else Color(0xFFFFD700)
+            } else pencolor
+
+            val nativePaint = NativePaint().apply {
+                color = actualColor.toArgb()
+                isAntiAlias = true
+                style = NativePaint.Style.STROKE
+                strokeJoin = Join.ROUND
+            }
+            val pointsToSave = if (arcSmoothing) {
+                bezierSmoothStroke(currentRawStroke)
+            } else {
+                currentRawStroke
+            }
+
+            when (strokePenStyle) {
+                PenStyle.SOLID -> {
+                    nativePaint.strokeCap = Cap.ROUND
+                    if (pointsToSave.size == 1) {
+                        val p = pointsToSave.first()
+                        nativePaint.strokeWidth = (0.2f + (p.pressure * 0.8f)) * thickness
+                        nativeCanvas.drawPoint(p.offset.x - minX, p.offset.y - minY, nativePaint)
+                    } else {
+                        for (i in 0 until pointsToSave.size - 1) {
+                            val start = pointsToSave[i]
+                            val end = pointsToSave[i + 1]
+                            nativePaint.strokeWidth = (0.2f + (end.pressure * 0.8f)) * thickness
+                            nativeCanvas.drawLine(
+                                start.offset.x - minX, start.offset.y - minY,
+                                end.offset.x - minX, end.offset.y - minY,
+                                nativePaint
+                            )
+                        }
+                    }
+                }
+                PenStyle.DASHED -> {
+                    val avgPressure = pointsToSave.map { 0.2f + it.pressure * 0.8f }.average().toFloat()
+                    nativePaint.strokeWidth = avgPressure * thickness
+                    nativePaint.strokeCap = Cap.ROUND
+                    nativePaint.pathEffect = android.graphics.DashPathEffect(
+                        floatArrayOf(thickness * 1.5f, thickness * 1f), 0f
+                    )
+                    val path = android.graphics.Path().apply {
+                        moveTo(pointsToSave.first().offset.x - minX, pointsToSave.first().offset.y - minY)
+                        for (i in 1 until pointsToSave.size) {
+                            lineTo(pointsToSave[i].offset.x - minX, pointsToSave[i].offset.y - minY)
+                        }
+                    }
+                    nativeCanvas.drawPath(path, nativePaint)
+                }
+                PenStyle.HIGHLIGHTER -> {
+                    nativePaint.alpha = 100
+                    nativePaint.strokeWidth = thickness * 1.5f
+                    nativePaint.strokeCap = Cap.SQUARE
+                    if (pointsToSave.size == 1) {
+                        val p = pointsToSave.first()
+                        nativeCanvas.drawPoint(p.offset.x - minX, p.offset.y - minY, nativePaint)
+                    } else {
+                        val path = android.graphics.Path().apply {
+                            moveTo(pointsToSave.first().offset.x - minX, pointsToSave.first().offset.y - minY)
+                            for (i in 1 until pointsToSave.size) {
+                                lineTo(pointsToSave[i].offset.x - minX, pointsToSave[i].offset.y - minY)
+                            }
+                        }
+                        nativeCanvas.drawPath(path, nativePaint)
+                    }
+                }
+            }
+            picture.endRecording()
+
+            //create the data representation
+            val newStroke = PenStroke(
+                id = UUID.randomUUID().toString(),
+                zIndex = 0f,
+                rawPoints = currentRawStroke,
+                points = pointsToSave,
+                arcSmoothing = arcSmoothing,
+                picture = picture,
+                thickness = thickness,
+                color = actualColor,
+                penStyle = strokePenStyle,
+                minX = minX, minY = minY, maxX = maxX, maxY = maxY
+            )
+            //find the chunk keys that need to be updated
+            val affectedKeys = getOverlappingChunkKeys(newStroke.boundingBox, CHUNK_SIZE)
+
+            // fast append to those specific chunks
+            affectedKeys.forEach { key ->
+                val chunk = activeChunks.getOrPut(key) {
+                    val parts = key.split(",")
+                    CanvasChunk(parts[0].toInt(), parts[1].toInt(), CHUNK_SIZE)
+                }
+
+                chunk.canvas.save()
+                // Shift the canvas backward so the chunk's top-left is 0,0 locally
+                chunk.canvas.translate(-chunk.bounds.left, -chunk.bounds.top)
+
+                // translate to the stroke's actual coordinates and draw it
+                chunk.canvas.translate(newStroke.minX, newStroke.minY)
+                chunk.canvas.drawPicture(newStroke.picture)
+
+                chunk.canvas.restore()
+            }
+
+            // 3. Update states
+            cacheVersion++
+            canvasElements = canvasElements + newStroke
+            undoStack = undoStack + CanvasAction.AddElements(listOf(newStroke))
+            redoStack = emptyList()
+
+            if (currentTool == ActiveTool.IMPORTANT_PEN) {
+                viewModel.processImportantStroke(newStroke)
+
+                // Cancel any existing timer
+                boundingBoxJob?.cancel()
+
+                // Launch debounce timer
+                boundingBoxJob = coroutineScope.launch {
+                    // Debounce: wait 300ms for user to stop drawing
+                    kotlinx.coroutines.delay(300)
+
+                    // Use the latest pending bounds (from ViewModel)
+                    pendingBoundsInfo?.let { boundsInfo ->
+                        confirmedBoundingBox = Rect(boundsInfo.minX, boundsInfo.minY, boundsInfo.maxX, boundsInfo.maxY)
+                        confirmedCategoryColor = Color(boundsInfo.colorArgb)
+
+                        // Auto-hide after 1 second
+                        kotlinx.coroutines.delay(1000)
+                        confirmedBoundingBox = null
+                        confirmedCategoryColor = null
+                        pendingBoundsInfo = null
+                    }
+                }
+            }
+
+            currentRawStroke = emptyList()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { canvasRootCoords[0] = it }
+            .pointerInput(currentTool, removeJitterAmount, smoothCurrentStroke, arcSmoothing, pencolor, thickness, penStyle, selectedImportantCategory) {
+                // A stylus landing on a closed text box draws on it (or erases, lassoes) rather
+                // than reaching the box: take it here, before the box sees it. Fingers and mice
+                // still reach boxes (double-tap / click to edit), and the box being edited keeps
+                // the pen so you can still place the cursor or select text with it.
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (down.type != PointerType.Stylus || down.isConsumed) return@awaitEachGesture
+                    // Leave the format bar and its drag pill alone.
+                    val rootCoords = canvasRootCoords[0]
+                    val onFormatUi = rootCoords != null && listOf(formatToolbarCoords[0], formatToolbarCoords[2]).any { c ->
+                        c != null && c.isAttached && rootCoords.localBoundingBoxOf(c).contains(down.position)
+                    }
+                    if (onFormatUi) return@awaitEachGesture
+                    val world = screenToWorld(down.position)
+                    val onClosedBox = (canvasElements + selectedElements).any {
+                        it is com.nvemuri.parallelnotes.data.entities.TextElement &&
+                            it.id != editingTextElementId && it.boundingBox.contains(world)
+                    }
+                    if (!onClosedBox) return@awaitEachGesture
+                    down.consume()
+                    canvasGesture(down, PointerEventPass.Initial)
+                }
+            }
+            .pointerInput(Unit) {
+                // Stylus hover cursor. On the root box, not the canvas, so it keeps tracking over text boxes.
+                awaitPointerEventScope {
+                    while(true){
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull() ?: continue
+                        if (change.type == PointerType.Stylus){
+                            when (event.type){
+                                PointerEventType.Move,
+                                PointerEventType.Press,
+                                PointerEventType.Release -> {
+                                    cursorPosition = change.position
+                                }
+                                PointerEventType.Exit -> {
+                                    cursorPosition = null
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -1494,560 +2084,12 @@ fun DrawingCanvas(
                     }
                 }
             }
-            .pointerInput(Unit){
-                awaitPointerEventScope {
-                    while(true){
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull() ?: continue
-                        if (change.type == PointerType.Stylus){
-                            when (event.type){
-                                PointerEventType.Move,
-                                PointerEventType.Press,
-                                PointerEventType.Release -> {
-                                    cursorPosition = change.position
-                                }
-                                PointerEventType.Exit -> {
-                                    cursorPosition = null
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             .pointerInput(currentTool, removeJitterAmount, smoothCurrentStroke, arcSmoothing, pencolor, thickness, penStyle, selectedImportantCategory){
                 awaitEachGesture {
-                    // POINTER DOWN
+                    // A stylus on a closed text box was already taken (and consumed) by the root box.
                     val down = awaitFirstDown()
                     down.consume()
-
-                    // check if its a stylus and get pressure
-                    val isStylus = down.type == PointerType.Stylus
-                    val hasSelection = selectedElements.isNotEmpty()
-                    // Drawing and lasso are both stylus-only. With nothing selected a finger has
-                    // no job here at all — it pans the viewport instead (handled upstream).
-                    // With a selection, a finger may still drag or resize it.
-                    if (!isStylus && !hasSelection) return@awaitEachGesture
-                    val startPressure = down.pressure
-
-                    // Streamline stuff (position)
-                    var virtualBrush = screenToWorld(down.position)
-                    val stringLength = removeJitterAmount
-
-                    //streamline stuff (velocity)
-                    var lastTime = down.uptimeMillis
-                    var lastHardwarePos = screenToWorld(down.position)
-
-                    val maxVelo = 5.0f // may need to be tweaked
-
-                    // Cancel bounding box display when user starts drawing
-                    if (currentTool == ActiveTool.IMPORTANT_PEN) {
-                        boundingBoxJob?.cancel()
-                        confirmedBoundingBox = null
-                        confirmedCategoryColor = null
-                    }
-
-                    //make a single dot if just tapped
-                    if ((currentTool == ActiveTool.DRAW || currentTool == ActiveTool.IMPORTANT_PEN) && !hasSelection) {
-                        currentRawStroke = listOf(Point(screenToWorld(down.position), startPressure, down.uptimeMillis))
-
-                    }
-
-                    //determining what theyre doing if its lasso or there's an active selection to interact with
-                    val isTextOnlySelection = selectedElements.isNotEmpty() && selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }
-                    if (currentTool == ActiveTool.LASSO || hasSelection) {
-                        // Check for resize handle hit (image-only selections, in screen space)
-                        val allResizable = selectedElements.isNotEmpty() && selectedElements.all { it is ImageElement || it is com.nvemuri.parallelnotes.data.entities.TextElement }
-                        val hitHandle: ResizeHandle? = if (allResizable) {
-                            val selBounds = selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
-                                Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
-                            }
-                            val htl = toScreen(Offset(selBounds.left, selBounds.top))
-                            val hbr = toScreen(Offset(selBounds.right, selBounds.bottom))
-                            val isTextOnly = selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }
-                            val handleMap = if (isTextOnly) mapOf(
-                                ResizeHandle.L to Offset(htl.x, (htl.y + hbr.y) / 2f),
-                                ResizeHandle.R to Offset(hbr.x, (htl.y + hbr.y) / 2f)
-                            ) else mapOf(
-                                ResizeHandle.TL to htl,
-                                ResizeHandle.T  to Offset((htl.x + hbr.x) / 2f, htl.y),
-                                ResizeHandle.TR to Offset(hbr.x, htl.y),
-                                ResizeHandle.L  to Offset(htl.x, (htl.y + hbr.y) / 2f),
-                                ResizeHandle.R  to Offset(hbr.x, (htl.y + hbr.y) / 2f),
-                                ResizeHandle.BL to Offset(htl.x, hbr.y),
-                                ResizeHandle.B  to Offset((htl.x + hbr.x) / 2f, hbr.y),
-                                ResizeHandle.BR to hbr
-                            )
-                            handleMap.entries.firstOrNull { (_, pos) -> (down.position - pos).getDistance() < 30f }?.key
-                        } else null
-
-                        if (hitHandle != null) {
-                            // Enter resize mode — decode bitmap now so we only do it once
-                            resizingHandle = hitHandle
-                            resizeOriginalElements = selectedElements.toList()
-                            val firstElement = selectedElements.first()
-                            if (firstElement is ImageElement) {
-                                resizeBitmap = BitmapFactory.decodeFile(File(context.filesDir, firstElement.imagePath).absolutePath)
-                            } else {
-                                resizeBitmap = null
-                            }
-                            val selBounds = selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
-                                Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
-                            }
-                            resizePreviewRect = selBounds
-                            resizeStartRect = selBounds
-                            resizeStartPos = screenToWorld(down.position)
-                        } else if (selectedElements.isNotEmpty() && !isTextOnlySelection && isPointInPolygon(virtualBrush, lassoPath)) {
-                            // Check if they tapped inside an active selection for dragging
-                            isDraggingSelection = true
-                            dragLastPosition = virtualBrush
-                        }
-                    }
-                    // clear lasso if they tapped outside regardless of what tool is selected
-                    // (but not if we just started a resize gesture on a handle)
-                    val isOutsideSelection = if (isTextOnlySelection) {
-                        val sb = selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
-                            Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
-                        }
-                        !sb.contains(virtualBrush)
-                    } else {
-                        !isPointInPolygon(virtualBrush, lassoPath)
-                    }
-                    if (resizingHandle == null && selectedElements.isNotEmpty() && isOutsideSelection) {
-
-                        // tapped outside, commit ink back to the chunks
-                        if (selectedElements.isNotEmpty()) {
-
-                            selectedElements.forEach { element ->
-                                // Find the chunks this specific element overlaps
-                                val affectedKeys = getOverlappingChunkKeys(element.boundingBox, CHUNK_SIZE)
-
-                                // Fast append it to those chunks
-                                affectedKeys.forEach { key ->
-                                    val chunk = activeChunks.getOrPut(key) {
-                                        val parts = key.split(",")
-                                        CanvasChunk(parts[0].toInt(), parts[1].toInt(), CHUNK_SIZE)
-                                    }
-
-                                    chunk.canvas.save()
-                                    chunk.canvas.translate(-chunk.bounds.left + element.minX, -chunk.bounds.top + element.minY)
-                                    chunk.canvas.drawPicture(element.picture)
-                                    chunk.canvas.restore()
-                                }
-                            }
-                            cacheVersion++ // Trigger UI update
-
-                            if (lassoTotalDx != 0f || lassoTotalDy != 0f) {
-                                undoStack = undoStack + CanvasAction.MoveElements(selectedElements, lassoTotalDx, lassoTotalDy)
-                                redoStack = emptyList()
-                                lassoTotalDx = 0f
-                                lassoTotalDy = 0f
-                            }
-                            canvasElements = canvasElements + selectedElements
-                            commitTextEdit()
-                            selectedElements = emptyList()
-                            editingTextElementId = null
-                        }
-                        // Start a fresh lasso path
-                        isDraggingSelection = false
-                        if (currentTool == ActiveTool.LASSO){
-                            lassoPath = listOf(virtualBrush)
-                        } else {
-                            lassoPath = emptyList()
-                        }
-                    }
-
-                    // while pen is on screen
-                    do {
-                        val event: PointerEvent = awaitPointerEvent()
-                        val change = event.changes.first()
-
-                        if (change.pressed) {
-                            change.consume()
-                            val stylusPos = screenToWorld(change.position) //position of actual pointer
-                            if ((currentTool == ActiveTool.DRAW || currentTool == ActiveTool.IMPORTANT_PEN) && isStylus) {
-                                val movePressure = if (change.type == PointerType.Stylus) change.pressure else 1.0f
-
-                                val currentTime = change.uptimeMillis
-
-                                //streamline logic, velocity
-                                val dt = (currentTime - lastTime).toFloat()
-                                val hardwareDx = stylusPos.x - lastHardwarePos.x
-                                val hardwareDy = stylusPos.y - lastHardwarePos.y
-                                val hardwareDistance = sqrt((hardwareDx * hardwareDx) + (hardwareDy * hardwareDy))
-                                val velocity = if (dt > 0f) hardwareDistance / dt else 0f //instantaneous velocity of the pen
-                                val velocityScalar = (velocity / maxVelo).coerceIn(0.1f, 1.0f)
-
-                                val dynamicStringLength = stringLength * velocityScalar
-
-                                //streamline logic, position
-                                val dx = virtualBrush.x - stylusPos.x
-                                val dy = virtualBrush.y - stylusPos.y
-                                val distance = sqrt((dx * dx) + (dy * dy))
-
-                                if (distance > dynamicStringLength) {
-                                    val newBrushX = stylusPos.x + (dx / distance) * dynamicStringLength
-                                    val newBrushY = stylusPos.y + (dy / distance) * dynamicStringLength
-
-                                    virtualBrush = Offset(newBrushX, newBrushY)
-
-                                    // Only save the virtual brush's coordinates to the stroke array
-                                    currentRawStroke = currentRawStroke + Point(
-                                        virtualBrush,
-                                        movePressure,
-                                        currentTime
-                                    )
-                                }
-                            }
-                            else if (currentTool == ActiveTool.ERASESTROKE && isStylus) {
-
-                                val eraserRadius = 50f
-                                // Create the bounding box for the eraser touch
-                                val touchRect = Rect(
-                                    left = stylusPos.x - eraserRadius,
-                                    top = stylusPos.y - eraserRadius,
-                                    right = stylusPos.x + eraserRadius,
-                                    bottom = stylusPos.y + eraserRadius
-                                )
-
-                                // 1. Find the elements the user just touched
-                                val toErase = canvasElements.filter { element ->
-                                    // Fast bounding box check first
-                                    if (!element.boundingBox.overlaps(touchRect)) return@filter false
-
-                                    // check precisely if first is true
-                                    when (element) {
-                                        is PenStroke -> element.points.any {
-                                            (it.offset - stylusPos).getDistance() < eraserRadius
-                                        }
-                                        is ImageElement -> false // images are deleted via long press only
-                                        is com.nvemuri.parallelnotes.data.entities.TextElement -> false // same
-                                    }
-                                }
-
-                                if (toErase.isNotEmpty()) {
-                                    // Remove them from the main list immediately
-                                    canvasElements = canvasElements.filterNot { it in toErase }
-                                    undoStack = undoStack + CanvasAction.RemoveElements(toErase)
-                                    redoStack = emptyList()
-
-                                    // Notify ViewModel to remove from important strokes
-                                    viewModel.removeImportantStrokes(toErase)
-
-                                    // Figure out which chunks need to be redrawn
-                                    val dirtyChunkKeys = mutableSetOf<String>()
-                                    toErase.forEach { erasedElement ->
-                                        dirtyChunkKeys.addAll(getOverlappingChunkKeys(erasedElement.boundingBox, CHUNK_SIZE))
-                                    }
-
-                                    // Trigger the targeted rebuild
-                                    rebuildTargetedChunks(canvasElements, dirtyChunkKeys.toList())
-                                }
-
-                            } else if (currentTool == ActiveTool.LASSO || selectedElements.isNotEmpty()) {
-                                if (resizingHandle != null) {
-                                    // Delta-based resize: apply drag delta to the original rect captured at resize-start.
-                                    // This prevents snapping when the touch lands slightly off the handle corner,
-                                    // and allows the box to grow beyond any initial offset.
-                                    val start = resizeStartRect ?: resizePreviewRect ?: selectedElements.drop(1).fold(selectedElements.first().boundingBox) { acc, el ->
-                                        Rect(minOf(acc.left, el.minX), minOf(acc.top, el.minY), maxOf(acc.right, el.maxX), maxOf(acc.bottom, el.maxY))
-                                    }
-                                    val dx = stylusPos.x - resizeStartPos.x
-                                    val dy = stylusPos.y - resizeStartPos.y
-                                    // A text box has to stay wider than its own inset or the text
-                                    // gets no width at all and wraps one character per line.
-                                    val isTextSel = selectedElements.isNotEmpty() &&
-                                        selectedElements.all { it is com.nvemuri.parallelnotes.data.entities.TextElement }
-                                    val minDim = if (isTextSel) textElementInsetPx * 2f + 60f else 20f
-                                    resizePreviewRect = when (resizingHandle) {
-                                        ResizeHandle.BR -> Rect(start.left, start.top, maxOf(start.left + minDim, start.right + dx), maxOf(start.top + minDim, start.bottom + dy))
-                                        ResizeHandle.BL -> Rect(minOf(start.right - minDim, start.left + dx), start.top, start.right, maxOf(start.top + minDim, start.bottom + dy))
-                                        ResizeHandle.TR -> Rect(start.left, minOf(start.bottom - minDim, start.top + dy), maxOf(start.left + minDim, start.right + dx), start.bottom)
-                                        ResizeHandle.TL -> Rect(minOf(start.right - minDim, start.left + dx), minOf(start.bottom - minDim, start.top + dy), start.right, start.bottom)
-                                        ResizeHandle.R  -> Rect(start.left, start.top, maxOf(start.left + minDim, start.right + dx), start.bottom)
-                                        ResizeHandle.L  -> Rect(minOf(start.right - minDim, start.left + dx), start.top, start.right, start.bottom)
-                                        ResizeHandle.B  -> Rect(start.left, start.top, start.right, maxOf(start.top + minDim, start.bottom + dy))
-                                        ResizeHandle.T  -> Rect(start.left, minOf(start.bottom - minDim, start.top + dy), start.right, start.bottom)
-                                        null -> start
-                                    }
-                                } else if (isDraggingSelection) {
-                                    // Calculate the distance moved since the last frame
-                                    val dx = stylusPos.x - dragLastPosition.x
-                                    val dy = stylusPos.y - dragLastPosition.y
-                                    lassoTotalDx += dx
-                                    lassoTotalDy += dy
-
-                                    // Translate all selected strokes to new location
-                                    selectedElements = selectedElements.map { element ->
-                                        element.translate(dx, dy)
-                                    }
-
-                                    // Translate the lasso path so the lasso moves with the ink
-                                    lassoPath = lassoPath.map { offset ->
-                                        Offset(offset.x + dx, offset.y + dy)
-                                    }
-
-                                    dragLastPosition = stylusPos
-                                } else if (currentTool == ActiveTool.LASSO) {
-                                    // Just drawing the lasso loop
-                                    lassoPath = lassoPath + stylusPos
-                                }
-                            }
-                        }
-                    } while (event.changes.any { it.pressed })
-
-                    // Commit resize on pointer release — auto-commits element back to canvas so undo works cleanly
-                    if (resizingHandle != null) {
-                        val finalRect = resizePreviewRect
-                        val bitmap = resizeBitmap
-                        if (finalRect != null && finalRect.width > 0f && finalRect.height > 0f) {
-                            val resized = resizeOriginalElements.map { el ->
-                                if (el is ImageElement && bitmap != null) {
-                                    val newPicture = createImagePicture(bitmap, finalRect.width, finalRect.height)
-                                    el.copy(minX = finalRect.left, minY = finalRect.top, displayWidth = finalRect.width, displayHeight = finalRect.height, picture = newPicture)
-                                } else if (el is com.nvemuri.parallelnotes.data.entities.TextElement) {
-                                    // Height is auto-managed by content; only update position and width.
-                                    el.copy(minX = finalRect.left, minY = el.minY, displayWidth = finalRect.width)
-                                } else el
-                            }
-                            // Auto-commit: put resized elements back into canvas and rebuild chunks
-                            val dirtyKeys = mutableSetOf<String>()
-                            resizeOriginalElements.forEach { dirtyKeys.addAll(getOverlappingChunkKeys(it.boundingBox, CHUNK_SIZE)) }
-                            resized.forEach { dirtyKeys.addAll(getOverlappingChunkKeys(it.boundingBox, CHUNK_SIZE)) }
-                            canvasElements = canvasElements + resized
-                            commitTextEdit()
-                            selectedElements = emptyList()
-                            editingTextElementId = null
-                            lassoPath = emptyList()
-                            isDraggingSelection = false
-                            lassoTotalDx = 0f
-                            lassoTotalDy = 0f
-                            rebuildTargetedChunks(canvasElements, dirtyKeys.toList())
-                            undoStack = undoStack + CanvasAction.ResizeElements(resizeOriginalElements, resized)
-                            redoStack = emptyList()
-                        }
-                        resizingHandle = null
-                        resizeBitmap = null
-                        resizePreviewRect = null
-                        resizeOriginalElements = emptyList()
-                        resizeStartRect = null
-                        resizeStartPos = Offset.Zero
-                    }
-
-                    // FOR LASSO, CHECK IF THE USER CAPTURED ANYTHING
-                    if (currentTool == ActiveTool.LASSO && lassoPath.isNotEmpty()) {
-                        val newlySelected = mutableListOf<CanvasElement>()
-                        val unselected = mutableListOf<CanvasElement>()
-
-                        for (element in canvasElements) {
-                            val isSelected = when (element) {
-                                is PenStroke -> element.points.any { isPointInPolygon(it.offset, lassoPath) }
-                                is ImageElement -> listOf(
-                                    Offset(element.minX, element.minY),
-                                    Offset(element.maxX, element.minY),
-                                    Offset(element.maxX, element.maxY),
-                                    Offset(element.minX, element.maxY),
-                                    element.boundingBox.center
-                                ).any { isPointInPolygon(it, lassoPath) }
-                                is com.nvemuri.parallelnotes.data.entities.TextElement -> false
-                            }
-
-                            if (isSelected) {
-                                newlySelected.add(element)
-                            } else {
-                                unselected.add(element)
-                            }
-                        }
-
-                        selectedElements = selectedElements + newlySelected
-                        canvasElements = unselected
-
-                        // If we successfully picked something up, rebuild ONLY the chunks it came from
-                        if (newlySelected.isNotEmpty()) {
-                            val dirtyChunkKeys = mutableSetOf<String>()
-                            newlySelected.forEach { pickedUpElement ->
-                                dirtyChunkKeys.addAll(getOverlappingChunkKeys(pickedUpElement.boundingBox, CHUNK_SIZE))
-                            }
-
-                            rebuildTargetedChunks(canvasElements, dirtyChunkKeys.toList())
-                        }
-
-                        if (selectedElements.isEmpty()){
-                            lassoPath = emptyList()
-                        }
-                    }
-
-                    // IF DRAW, ADD LAST STROKE TO COMPLETED
-                    if ((currentTool == ActiveTool.DRAW || currentTool == ActiveTool.IMPORTANT_PEN) && currentRawStroke.isNotEmpty()) {
-                        //Convert new strokes to pictures so they can be displayed and moved efficiently
-                        //first find the size of the picture
-                        var minX = Float.MAX_VALUE
-                        var minY = Float.MAX_VALUE
-                        var maxX = -Float.MAX_VALUE
-                        var maxY = -Float.MAX_VALUE
-
-                        // Loop through all points to find the extreme edges
-                        for (point in currentRawStroke) {
-                            val x = point.offset.x
-                            val y = point.offset.y
-
-                            if (x < minX) minX = x
-                            if (y < minY) minY = y
-                            if (x > maxX) maxX = x
-                            if (y > maxY) maxY = y
-                        }
-
-                        val strokePenStyle = if (currentTool == ActiveTool.IMPORTANT_PEN) PenStyle.SOLID else penStyle
-                        val maxWidth = if (strokePenStyle == PenStyle.HIGHLIGHTER) thickness * 1.5f else thickness
-                        val padding = maxWidth / 2f
-
-                        minX -= padding
-                        minY -= padding
-                        maxX += padding
-                        maxY += padding
-                        val picture = Picture()
-                        val width = (maxX - minX).toInt() + 1
-                        val height = (maxY - minY).toInt() + 1
-                        val nativeCanvas: NativeCanvas = picture.beginRecording(width, height)
-
-                        //actually draw and take the picture
-                        val actualColor = if (currentTool == ActiveTool.IMPORTANT_PEN) {
-                            if (selectedImportantCategory != null) Color(selectedImportantCategory!!.colorArgb) else Color(0xFFFFD700)
-                        } else pencolor
-
-                        val nativePaint = NativePaint().apply {
-                            color = actualColor.toArgb()
-                            isAntiAlias = true
-                            style = NativePaint.Style.STROKE
-                            strokeJoin = Join.ROUND
-                        }
-                        val pointsToSave = if (arcSmoothing) {
-                            bezierSmoothStroke(currentRawStroke)
-                        } else {
-                            currentRawStroke
-                        }
-
-                        when (strokePenStyle) {
-                            PenStyle.SOLID -> {
-                                nativePaint.strokeCap = Cap.ROUND
-                                if (pointsToSave.size == 1) {
-                                    val p = pointsToSave.first()
-                                    nativePaint.strokeWidth = (0.2f + (p.pressure * 0.8f)) * thickness
-                                    nativeCanvas.drawPoint(p.offset.x - minX, p.offset.y - minY, nativePaint)
-                                } else {
-                                    for (i in 0 until pointsToSave.size - 1) {
-                                        val start = pointsToSave[i]
-                                        val end = pointsToSave[i + 1]
-                                        nativePaint.strokeWidth = (0.2f + (end.pressure * 0.8f)) * thickness
-                                        nativeCanvas.drawLine(
-                                            start.offset.x - minX, start.offset.y - minY,
-                                            end.offset.x - minX, end.offset.y - minY,
-                                            nativePaint
-                                        )
-                                    }
-                                }
-                            }
-                            PenStyle.DASHED -> {
-                                val avgPressure = pointsToSave.map { 0.2f + it.pressure * 0.8f }.average().toFloat()
-                                nativePaint.strokeWidth = avgPressure * thickness
-                                nativePaint.strokeCap = Cap.ROUND
-                                nativePaint.pathEffect = android.graphics.DashPathEffect(
-                                    floatArrayOf(thickness * 1.5f, thickness * 1f), 0f
-                                )
-                                val path = android.graphics.Path().apply {
-                                    moveTo(pointsToSave.first().offset.x - minX, pointsToSave.first().offset.y - minY)
-                                    for (i in 1 until pointsToSave.size) {
-                                        lineTo(pointsToSave[i].offset.x - minX, pointsToSave[i].offset.y - minY)
-                                    }
-                                }
-                                nativeCanvas.drawPath(path, nativePaint)
-                            }
-                            PenStyle.HIGHLIGHTER -> {
-                                nativePaint.alpha = 100
-                                nativePaint.strokeWidth = thickness * 1.5f
-                                nativePaint.strokeCap = Cap.SQUARE
-                                if (pointsToSave.size == 1) {
-                                    val p = pointsToSave.first()
-                                    nativeCanvas.drawPoint(p.offset.x - minX, p.offset.y - minY, nativePaint)
-                                } else {
-                                    val path = android.graphics.Path().apply {
-                                        moveTo(pointsToSave.first().offset.x - minX, pointsToSave.first().offset.y - minY)
-                                        for (i in 1 until pointsToSave.size) {
-                                            lineTo(pointsToSave[i].offset.x - minX, pointsToSave[i].offset.y - minY)
-                                        }
-                                    }
-                                    nativeCanvas.drawPath(path, nativePaint)
-                                }
-                            }
-                        }
-                        picture.endRecording()
-
-                        //create the data representation
-                        val newStroke = PenStroke(
-                            id = UUID.randomUUID().toString(),
-                            zIndex = 0f,
-                            rawPoints = currentRawStroke,
-                            points = pointsToSave,
-                            arcSmoothing = arcSmoothing,
-                            picture = picture,
-                            thickness = thickness,
-                            color = actualColor,
-                            penStyle = strokePenStyle,
-                            minX = minX, minY = minY, maxX = maxX, maxY = maxY
-                        )
-                        //find the chunk keys that need to be updated
-                        val affectedKeys = getOverlappingChunkKeys(newStroke.boundingBox, CHUNK_SIZE)
-
-                        // fast append to those specific chunks
-                        affectedKeys.forEach { key ->
-                            val chunk = activeChunks.getOrPut(key) {
-                                val parts = key.split(",")
-                                CanvasChunk(parts[0].toInt(), parts[1].toInt(), CHUNK_SIZE)
-                            }
-
-                            chunk.canvas.save()
-                            // Shift the canvas backward so the chunk's top-left is 0,0 locally
-                            chunk.canvas.translate(-chunk.bounds.left, -chunk.bounds.top)
-
-                            // translate to the stroke's actual coordinates and draw it
-                            chunk.canvas.translate(newStroke.minX, newStroke.minY)
-                            chunk.canvas.drawPicture(newStroke.picture)
-
-                            chunk.canvas.restore()
-                        }
-
-                        // 3. Update states
-                        cacheVersion++
-                        canvasElements = canvasElements + newStroke
-                        undoStack = undoStack + CanvasAction.AddElements(listOf(newStroke))
-                        redoStack = emptyList()
-
-                        if (currentTool == ActiveTool.IMPORTANT_PEN) {
-                            viewModel.processImportantStroke(newStroke)
-
-                            // Cancel any existing timer
-                            boundingBoxJob?.cancel()
-
-                            // Launch debounce timer
-                            boundingBoxJob = coroutineScope.launch {
-                                // Debounce: wait 300ms for user to stop drawing
-                                kotlinx.coroutines.delay(300)
-
-                                // Use the latest pending bounds (from ViewModel)
-                                pendingBoundsInfo?.let { boundsInfo ->
-                                    confirmedBoundingBox = Rect(boundsInfo.minX, boundsInfo.minY, boundsInfo.maxX, boundsInfo.maxY)
-                                    confirmedCategoryColor = Color(boundsInfo.colorArgb)
-
-                                    // Auto-hide after 1 second
-                                    kotlinx.coroutines.delay(1000)
-                                    confirmedBoundingBox = null
-                                    confirmedCategoryColor = null
-                                    pendingBoundsInfo = null
-                                }
-                            }
-                        }
-
-                        currentRawStroke = emptyList()
-                    }
+                    canvasGesture(down, PointerEventPass.Main)
                 }
             }
     ) {
@@ -2478,6 +2520,7 @@ fun DrawingCanvas(
                     .width(72.dp)
                     .height(22.dp)
                     .background(Color.DarkGray.copy(alpha = 0.7f), RoundedCornerShape(50))
+                    .onGloballyPositioned { formatToolbarCoords[2] = it }
                     .pointerInput(editingTextEl.id + "_drag") {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
@@ -2560,6 +2603,18 @@ fun DrawingCanvas(
                     FormatButton(Icons.Filled.TableChart, "Table") {
                         if (com.nvemuri.parallelnotes.utils.isInTable(it)) com.nvemuri.parallelnotes.utils.addTableRow(it) ?: it
                         else com.nvemuri.parallelnotes.utils.insertTable(it)
+                    }
+                    // Column buttons, only while the cursor is in a table.
+                    if (com.nvemuri.parallelnotes.utils.isInTable(editingTextValue)) {
+                        FormatButton(TableIcons.AddColumn, "Add column") {
+                            com.nvemuri.parallelnotes.utils.addTableColumn(it) ?: it
+                        }
+                        // Hidden for a one-column table, which can't lose its last column.
+                        if (com.nvemuri.parallelnotes.utils.tableColumnCount(editingTextValue) > 1) {
+                            FormatButton(TableIcons.DeleteColumn, "Delete column") {
+                                com.nvemuri.parallelnotes.utils.deleteTableColumn(it) ?: it
+                            }
+                        }
                     }
                 }
             }
