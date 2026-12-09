@@ -758,6 +758,9 @@ private fun ToolbarResizeHandle(onDrag: (dy: Float) -> Unit, onDragEnd: () -> Un
 private const val RULED_LINE_SPACING = 200f
 private val RULED_LINE_COLOR = Color(0xFFB3CDE0)
 
+/** Whether an element is drawn into the raster chunks. Text boxes are drawn by Compose instead. */
+private fun CanvasElement.isRasterized() = this !is com.nvemuri.parallelnotes.data.entities.TextElement
+
 @Composable
 fun DrawingCanvas(
     currentTool: ActiveTool,
@@ -778,6 +781,15 @@ fun DrawingCanvas(
     // state integer to force Compose to redraw when we mutate the bitmap
     var cacheVersion by remember { mutableIntStateOf(0) }
     var activeChunks by remember { mutableStateOf(mutableMapOf<String, CanvasChunk>()) }
+    // Free the tiles when the note closes. Left to the GC, each open of a big note stacked
+    // another few hundred MB of tile bitmaps (and their GPU textures) on the last, until the
+    // tablet ran short of memory and drawing crawled.
+    DisposableEffect(Unit) {
+        onDispose {
+            activeChunks.values.forEach { it.recycle() }
+            activeChunks = mutableMapOf()
+        }
+    }
     val CHUNK_SIZE = 512
     // In-session text undo: how many typing bursts to retain, and the pause that ends one.
     val MAX_TEXT_EDIT_STEPS = 10
@@ -789,24 +801,32 @@ fun DrawingCanvas(
     // Helper function for rebuilding chunks
     val rebuildTargetedChunks: (List<CanvasElement>, List<String>) -> Unit = { allElements, dirtyChunkKeys ->
         dirtyChunkKeys.forEach { key ->
-            // Get the chunk (or create it if it doesn't exist yet)
-            val chunk = activeChunks.getOrPut(key) {
-                val parts = key.split(",")
-                CanvasChunk(parts[0].toInt(), parts[1].toInt(), CHUNK_SIZE)
+            val parts = key.split(",")
+            val gx = parts[0].toInt()
+            val gy = parts[1].toInt()
+            val keyBounds = Rect(
+                (gx * CHUNK_SIZE).toFloat(), (gy * CHUNK_SIZE).toFloat(),
+                ((gx + 1) * CHUNK_SIZE).toFloat(), ((gy + 1) * CHUNK_SIZE).toFloat()
+            )
+            // Text boxes are drawn by Compose, not into chunks, so they don't count.
+            val inChunk = allElements.filter { it.isRasterized() && it.boundingBox.overlaps(keyBounds) }
+            if (inChunk.isEmpty()) {
+                // Nothing left here: drop the tile instead of keeping 1 MB of transparency.
+                activeChunks.remove(key)?.recycle()
+                return@forEach
             }
+            val chunk = activeChunks.getOrPut(key) { CanvasChunk(gx, gy, CHUNK_SIZE) }
 
             // Clear this specific chunk
             chunk.clear()
 
-            // Find ALL elements that overlap this chunk's bounding box and redraw them
-            allElements.forEach { element ->
-                if (element.boundingBox.overlaps(chunk.bounds)) {
-                    // have to shift the canvas negatively by the chunk's starting position so the stroke draws in the right local spot!
-                    chunk.canvas.save()
-                    chunk.canvas.translate(-chunk.bounds.left + element.minX, -chunk.bounds.top + element.minY)
-                    chunk.canvas.drawPicture(element.picture)
-                    chunk.canvas.restore()
-                }
+            // Redraw every element that overlaps this chunk
+            inChunk.forEach { element ->
+                // have to shift the canvas negatively by the chunk's starting position so the stroke draws in the right local spot!
+                chunk.canvas.save()
+                chunk.canvas.translate(-chunk.bounds.left + element.minX, -chunk.bounds.top + element.minY)
+                chunk.canvas.drawPicture(element.picture)
+                chunk.canvas.restore()
             }
         }
         cacheVersion++ // Trigger Compose to re-render the chunks
@@ -1329,9 +1349,10 @@ fun DrawingCanvas(
             val elementsToRender = canvasElements
             // Rasterizing a large note takes a while, so do it off the main thread (keeps the
             // loading spinner animating) into a fresh map, then swap it in.
-            val builtChunks = withContext(Dispatchers.Default) {
-                val chunks = mutableMapOf<String, CanvasChunk>()
-                elementsToRender.forEach { element ->
+            // Declared out here so a cancelled build (note closed mid-load) can free what it made.
+            val chunks = mutableMapOf<String, CanvasChunk>()
+            val builtChunks = try { withContext(Dispatchers.Default) {
+                elementsToRender.filter { it.isRasterized() }.forEach { element ->
                     getOverlappingChunkKeys(element.boundingBox, CHUNK_SIZE).forEach { key ->
                         val chunk = chunks.getOrPut(key) {
                             val parts = key.split(",")
@@ -1344,10 +1365,17 @@ fun DrawingCanvas(
                     }
                 }
                 chunks
+            } } catch (e: kotlinx.coroutines.CancellationException) {
+                // This effect restarts whenever the elements change, which can land mid-build.
+                // withContext only throws once its block has finished, so nothing still draws here.
+                chunks.values.forEach { it.recycle() }
+                throw e
             }
             if (activeChunks.isEmpty()) {
                 activeChunks = builtChunks
                 cacheVersion++
+            } else {
+                builtChunks.values.forEach { it.recycle() }
             }
         }
         // Wait for the frame showing the chunks to actually be drawn before dropping the
@@ -1468,7 +1496,7 @@ fun DrawingCanvas(
             // tapped outside, commit ink back to the chunks
             if (selectedElements.isNotEmpty()) {
 
-                selectedElements.forEach { element ->
+                selectedElements.filter { it.isRasterized() }.forEach { element ->
                     // Find the chunks this specific element overlaps
                     val affectedKeys = getOverlappingChunkKeys(element.boundingBox, CHUNK_SIZE)
 
@@ -2123,7 +2151,14 @@ fun DrawingCanvas(
             // efficient displaying with bitmap for completed strokes
             // bitmap chunked so for easier rerendering and expansion
             val trigger = cacheVersion
+            // Only the tiles in view: drawing the rest keeps the whole note's tiles resident
+            // on the GPU, which on a big note is hundreds of MB.
+            val visibleWorld = Rect(
+                -viewportPan.x / viewportScale, -viewportPan.y / viewportScale,
+                (size.width - viewportPan.x) / viewportScale, (size.height - viewportPan.y) / viewportScale
+            )
             activeChunks.values.forEach { chunk ->
+                if (!chunk.bounds.overlaps(visibleWorld)) return@forEach
                 drawImage(
                     image = chunk.bitmap.asImageBitmap(),
                     topLeft = Offset(chunk.bounds.left, chunk.bounds.top)
