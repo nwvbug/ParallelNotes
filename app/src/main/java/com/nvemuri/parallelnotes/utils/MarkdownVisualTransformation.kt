@@ -163,7 +163,36 @@ fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
     return builder.toAnnotatedString()
 }
 
-class MarkdownVisualTransformation : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(buildMarkdownAnnotatedString(text.text), OffsetMapping.Identity)
+/**
+ * The editor's styling. With a [suggestion], its grey ghost text is drawn after the cursor;
+ * that's the one case where the mapping isn't the identity: offsets after the cursor shift by
+ * the ghost's length, and every offset inside the ghost maps back to the cursor.
+ */
+data class MarkdownVisualTransformation(val suggestion: LatexSuggestion? = null) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        val s = suggestion
+        // The suggestion is computed from the same value, but check it still fits this text.
+        val fits = s != null && s.position <= raw.length &&
+            raw.regionMatches(s.position - s.typed.length - 1, "\\" + s.typed, 0, s.typed.length + 1)
+        if (!fits) return TransformedText(buildMarkdownAnnotatedString(raw), OffsetMapping.Identity)
+
+        val pos = s!!.position
+        val ghost = s.ghost
+        // Styled with the ghost already in the string, so paragraph styles (list indents) cover
+        // it as part of its line; then the ghost itself is greyed.
+        val shown = buildMarkdownAnnotatedString(raw.substring(0, pos) + ghost + raw.substring(pos))
+        val styled = AnnotatedString.Builder(shown).apply {
+            addStyle(SpanStyle(color = MARKER_COLOR, fontWeight = FontWeight.Normal), pos, pos + ghost.length)
+        }.toAnnotatedString()
+        val mapping = object : OffsetMapping {
+            override fun originalToTransformed(offset: Int) = if (offset <= pos) offset else offset + ghost.length
+            override fun transformedToOriginal(offset: Int) = when {
+                offset <= pos -> offset
+                offset <= pos + ghost.length -> pos
+                else -> offset - ghost.length
+            }
+        }
+        return TransformedText(styled, mapping)
+    }
 }

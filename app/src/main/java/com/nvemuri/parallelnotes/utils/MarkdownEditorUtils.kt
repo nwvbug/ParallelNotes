@@ -4,8 +4,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 
 fun handleMarkdownTextEdit(typedOld: TextFieldValue, typedNew: TextFieldValue): TextFieldValue {
-    // A finished \alpha becomes α first; the rest then sees the edit with it already swapped.
-    val (oldValue, newValue) = replaceGreekCommand(typedOld, typedNew) ?: (typedOld to typedNew)
+    // A finished \alpha (or \infty, ...) becomes its symbol first; the rest then sees the edit with it already swapped.
+    val (oldValue, newValue) = replaceLatexCommand(typedOld, typedNew) ?: (typedOld to typedNew)
     // Check if exactly one character was added and it's a newline
     if (newValue.text.length - oldValue.text.length == 1) {
         val insertionPos = newValue.selection.start - 1

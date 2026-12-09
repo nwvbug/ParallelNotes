@@ -2451,8 +2451,10 @@ fun DrawingCanvas(
                             .padding(with(density) { textElementInsetPx.toDp() })
                             .onPreviewKeyEvent { event ->
                                 if (event.key == Key.Tab && event.type == KeyEventType.KeyDown) {
-                                    // In a table, Tab moves between cells instead of indenting.
-                                    val newTextFieldValue = com.nvemuri.parallelnotes.utils.moveToTableCell(editingTextValue, event.isShiftPressed)
+                                    // Tab accepts a grey \command completion; in a table it moves between
+                                    // cells instead of indenting.
+                                    val newTextFieldValue = (if (event.isShiftPressed) null else com.nvemuri.parallelnotes.utils.acceptLatexSuggestion(editingTextValue))
+                                        ?: com.nvemuri.parallelnotes.utils.moveToTableCell(editingTextValue, event.isShiftPressed)
                                         ?: com.nvemuri.parallelnotes.utils.handleTabIndent(editingTextValue, event.isShiftPressed)
                                     if (newTextFieldValue != null) {
                                         recordTextEditCheckpoint(editingTextValue, newTextFieldValue)
@@ -2469,7 +2471,10 @@ fun DrawingCanvas(
                                 false
                             },
                         textStyle = textElementTextStyle,
-                        visualTransformation = com.nvemuri.parallelnotes.utils.MarkdownVisualTransformation()
+                        // Carries the grey \command completion, if one applies at the cursor.
+                        visualTransformation = com.nvemuri.parallelnotes.utils.MarkdownVisualTransformation(
+                            com.nvemuri.parallelnotes.utils.latexSuggestion(editingTextValue)
+                        )
                     )
                     }
                 } else {
