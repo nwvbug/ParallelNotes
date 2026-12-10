@@ -19,7 +19,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 private val TABLE_LINE = Regex("^\\s*\\|")
 private val SEPARATOR_CELL = Regex("^\\s*:?-+:?\\s*$")
 
-internal fun isTableLine(line: String) = TABLE_LINE.containsMatchIn(line)
+fun isTableLine(line: String) = TABLE_LINE.containsMatchIn(line)
 
 /** A table's lines: [startLine, endLine] inclusive, as indices into text.split('\n'). */
 private data class TableBlock(val startLine: Int, val endLine: Int)

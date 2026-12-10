@@ -7,8 +7,8 @@ import com.nvemuri.parallelnotes.utils.indentLines
 import com.nvemuri.parallelnotes.utils.toggleBulletList
 import com.nvemuri.parallelnotes.utils.toggleInlineMarker
 import com.nvemuri.parallelnotes.utils.toggleNumberedList
-import org.junit.Assert.assertEquals
-import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.Test
 
 class MarkdownFormattingTest {
 

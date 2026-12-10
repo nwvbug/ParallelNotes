@@ -3,8 +3,8 @@ package com.nvemuri.parallelnotes
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.nvemuri.parallelnotes.utils.handleMarkdownTextEdit
-import org.junit.Assert.assertEquals
-import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.Test
 
 class MarkdownListContinuationTest {
 
