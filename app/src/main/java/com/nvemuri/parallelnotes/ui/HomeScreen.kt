@@ -32,13 +32,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
+import org.jetbrains.compose.resources.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
-import com.nvemuri.parallelnotes.R
+import com.nvemuri.parallelnotes.resources.Res
+import com.nvemuri.parallelnotes.resources.parallelnotesiconblack
+import com.nvemuri.parallelnotes.resources.plus
 import com.nvemuri.parallelnotes.data.NoteEntity
 import com.nvemuri.parallelnotes.data.entities.ImportantStrokeEntity
 import com.nvemuri.parallelnotes.data.toCanvasElement
@@ -102,7 +104,7 @@ fun HomeScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Image(
-                            painter = painterResource(id = R.drawable.parallelnotesiconblack),
+                            painter = painterResource(Res.drawable.parallelnotesiconblack),
                             contentDescription = "Go to Homepage",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
@@ -152,7 +154,7 @@ fun HomeScreen(
                         modifier = Modifier.size(48.dp),
                         content = {
                             Icon(
-                                painter=painterResource(id = R.drawable.plus),
+                                painter=painterResource(Res.drawable.plus),
                                 contentDescription = "New Folder",
                                 tint = Color.Unspecified,
                                 modifier = Modifier.padding(12.dp)

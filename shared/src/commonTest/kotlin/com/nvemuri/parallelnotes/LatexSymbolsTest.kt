@@ -7,9 +7,10 @@ import com.nvemuri.parallelnotes.utils.acceptLatexSuggestion
 import com.nvemuri.parallelnotes.utils.handleMarkdownTextEdit
 import com.nvemuri.parallelnotes.utils.latexSuggestion
 import androidx.compose.ui.text.AnnotatedString
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertEquals
-import org.junit.Test
+import androidx.compose.ui.text.font.FontFamily
+import kotlin.test.assertNull
+import kotlin.test.assertEquals
+import kotlin.test.Test
 
 class LatexSymbolsTest {
 
@@ -70,7 +71,7 @@ class LatexSymbolsTest {
 
     @Test fun ghostDrawnAfterCursorWithShiftedMapping() {
         val v = at("x \\inf^ y")
-        val t = MarkdownVisualTransformation(latexSuggestion(v)).filter(AnnotatedString(v.text))
+        val t = MarkdownVisualTransformation(FontFamily.Monospace, latexSuggestion(v)).filter(AnnotatedString(v.text))
         assertEquals("x \\infty ∞ y", t.text.text)
         // Cursor at 6; the ghost "ty ∞" is 4 chars.
         assertEquals(6, t.offsetMapping.originalToTransformed(6))
@@ -81,7 +82,7 @@ class LatexSymbolsTest {
 
     @Test fun staleSuggestionIgnored() {
         val s = latexSuggestion(at("\\inf^"))
-        val t = MarkdownVisualTransformation(s).filter(AnnotatedString("hello"))
+        val t = MarkdownVisualTransformation(FontFamily.Monospace, s).filter(AnnotatedString("hello"))
         assertEquals("hello", t.text.text)
     }
 }

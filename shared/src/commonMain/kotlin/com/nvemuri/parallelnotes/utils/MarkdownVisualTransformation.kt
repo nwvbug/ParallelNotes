@@ -3,9 +3,7 @@ package com.nvemuri.parallelnotes.utils
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.ParagraphStyle
-import androidx.compose.ui.text.PlatformParagraphStyle
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -15,7 +13,14 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.unit.sp
-import com.nvemuri.parallelnotes.R
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import org.jetbrains.compose.resources.Font
+import com.nvemuri.parallelnotes.resources.Res
+import com.nvemuri.parallelnotes.resources.jetbrains_mono_bold
+import com.nvemuri.parallelnotes.resources.jetbrains_mono_bold_italic
+import com.nvemuri.parallelnotes.resources.jetbrains_mono_italic
+import com.nvemuri.parallelnotes.resources.jetbrains_mono_regular
 
 private val BASE_FONT_SIZE = 32.sp
 
@@ -32,13 +37,19 @@ private val BULLET_GLYPHS = charArrayOf('•', '◦', '▪') // • ◦ ▪
  * Bundled monospace font for tables (JetBrains Mono NL, SIL OFL 1.1). The system "monospace"
  * family can't be trusted: some OEMs (OnePlus, at least) map it to their proportional UI
  * font, and then padded table cells stop lining up.
+ *
+ * Compose resources only load fonts inside composition, so this is a composable: get it once
+ * in the screen and pass it to [buildMarkdownAnnotatedString] / [MarkdownVisualTransformation].
  */
-val TableMonospace = FontFamily(
-    Font(R.font.jetbrains_mono_regular, FontWeight.Normal, FontStyle.Normal),
-    Font(R.font.jetbrains_mono_bold, FontWeight.Bold, FontStyle.Normal),
-    Font(R.font.jetbrains_mono_italic, FontWeight.Normal, FontStyle.Italic),
-    Font(R.font.jetbrains_mono_bold_italic, FontWeight.Bold, FontStyle.Italic),
-)
+@Composable
+fun tableMonospace(): FontFamily {
+    val regular = Font(Res.font.jetbrains_mono_regular, FontWeight.Normal, FontStyle.Normal)
+    val bold = Font(Res.font.jetbrains_mono_bold, FontWeight.Bold, FontStyle.Normal)
+    val italic = Font(Res.font.jetbrains_mono_italic, FontWeight.Normal, FontStyle.Italic)
+    val boldItalic = Font(Res.font.jetbrains_mono_bold_italic, FontWeight.Bold, FontStyle.Italic)
+    // One instance across recompositions, so the editor's transformation compares equal.
+    return remember(regular, bold, italic, boldItalic) { FontFamily(regular, bold, italic, boldItalic) }
+}
 
 private const val INDENT_BASE_SP = 12f
 private const val INDENT_PER_LEVEL_SP = 24f
@@ -54,7 +65,7 @@ private const val INDENT_PER_LEVEL_SP = 24f
  * markers are swapped char-for-char, which is what lets the editor use an identity
  * offset mapping.
  */
-fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
+fun buildMarkdownAnnotatedString(raw: String, tableFont: FontFamily): AnnotatedString {
     // Build the displayed string by swapping leading list markers for bullet glyphs.
     // Each swap is a single char for a single char, so length is preserved and the
     // identity offset mapping stays valid (no cursor remapping needed).
@@ -111,7 +122,7 @@ fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
     tableLines.forEachIndexed { i, match ->
         val start = match.range.first
         val end = match.range.last + 1
-        builder.addStyle(SpanStyle(fontFamily = TableMonospace), start, end)
+        builder.addStyle(SpanStyle(fontFamily = tableFont), start, end)
         val isSeparator = Regex("^\\s*\\|(\\s*:?-+:?\\s*\\|)+\\s*$").matches(match.value)
         if (isSeparator) {
             builder.addStyle(SpanStyle(color = MARKER_COLOR), start, end)
@@ -153,7 +164,7 @@ fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
                 textIndent = TextIndent(firstLine = indent, restLine = indent),
                 // Drop per-paragraph font padding; otherwise each bullet line adds
                 // top+bottom padding and the list spreads out vertically vs. the rendered view.
-                platformStyle = PlatformParagraphStyle(includeFontPadding = false)
+                platformStyle = noFontPadding
             ),
             lineStart,
             lineEnd
@@ -168,20 +179,23 @@ fun buildMarkdownAnnotatedString(raw: String): AnnotatedString {
  * that's the one case where the mapping isn't the identity: offsets after the cursor shift by
  * the ghost's length, and every offset inside the ghost maps back to the cursor.
  */
-data class MarkdownVisualTransformation(val suggestion: LatexSuggestion? = null) : VisualTransformation {
+data class MarkdownVisualTransformation(
+    val tableFont: FontFamily,
+    val suggestion: LatexSuggestion? = null,
+) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
         val s = suggestion
         // The suggestion is computed from the same value, but check it still fits this text.
         val fits = s != null && s.position <= raw.length &&
             raw.regionMatches(s.position - s.typed.length - 1, "\\" + s.typed, 0, s.typed.length + 1)
-        if (!fits) return TransformedText(buildMarkdownAnnotatedString(raw), OffsetMapping.Identity)
+        if (!fits) return TransformedText(buildMarkdownAnnotatedString(raw, tableFont), OffsetMapping.Identity)
 
         val pos = s!!.position
         val ghost = s.ghost
         // Styled with the ghost already in the string, so paragraph styles (list indents) cover
         // it as part of its line; then the ghost itself is greyed.
-        val shown = buildMarkdownAnnotatedString(raw.substring(0, pos) + ghost + raw.substring(pos))
+        val shown = buildMarkdownAnnotatedString(raw.substring(0, pos) + ghost + raw.substring(pos), tableFont)
         val styled = AnnotatedString.Builder(shown).apply {
             addStyle(SpanStyle(color = MARKER_COLOR, fontWeight = FontWeight.Normal), pos, pos + ghost.length)
         }.toAnnotatedString()
@@ -196,3 +210,6 @@ data class MarkdownVisualTransformation(val suggestion: LatexSuggestion? = null)
         return TransformedText(styled, mapping)
     }
 }
+
+/** Per-paragraph style that turns off Android's extra font padding (null where there's none). */
+internal expect val noFontPadding: androidx.compose.ui.text.PlatformParagraphStyle?

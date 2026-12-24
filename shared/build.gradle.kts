@@ -21,11 +21,18 @@ kotlin {
             // api: the shared code's public signatures use Compose types (TextFieldValue, ImageVector).
             api(libs.jetbrains.compose.runtime)
             api(libs.jetbrains.compose.ui)
+            // Fonts and icons in src/commonMain/composeResources; the app uses Res too.
+            api(libs.jetbrains.compose.components.resources)
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
         }
     }
+}
+
+compose.resources {
+    packageOfResClass = "com.nvemuri.parallelnotes.resources"
+    publicResClass = true
 }
 
 android {

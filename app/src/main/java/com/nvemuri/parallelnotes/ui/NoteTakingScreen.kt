@@ -21,7 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material3.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.res.painterResource
+import org.jetbrains.compose.resources.painterResource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEvent
@@ -52,7 +52,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 
 import androidx.activity.compose.BackHandler
-import com.nvemuri.parallelnotes.R
+import com.nvemuri.parallelnotes.resources.Res
+import com.nvemuri.parallelnotes.resources.draw
+import com.nvemuri.parallelnotes.resources.erase
+import com.nvemuri.parallelnotes.resources.image_add
+import com.nvemuri.parallelnotes.resources.lasso
+import com.nvemuri.parallelnotes.resources.more
+import com.nvemuri.parallelnotes.resources.parallel_notes_logo
+import com.nvemuri.parallelnotes.resources.temp_important_stroke_icon
 import com.nvemuri.parallelnotes.data.entities.ImageElement
 import com.nvemuri.parallelnotes.data.entities.PenStroke
 import com.nvemuri.parallelnotes.data.entities.Point
@@ -364,7 +371,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                     ) {
                         var tint = penColor
                         Icon(
-                            painter = painterResource(id = R.drawable.draw),
+                            painter = painterResource(Res.drawable.draw),
                             contentDescription = "Draw Tool",
                             tint = tint,
                             modifier = Modifier.padding(6.dp)
@@ -388,7 +395,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                     ) {
                         val iconColor = if (selectedImportantCategory != null) Color(selectedImportantCategory!!.colorArgb) else Color(0xFFFFD700)
                         Icon(
-                            painter = painterResource(id = R.drawable.temp_important_stroke_icon),
+                            painter = painterResource(Res.drawable.temp_important_stroke_icon),
                             contentDescription = "Important Pen",
                             tint = iconColor,
                             modifier = Modifier.padding(6.dp)
@@ -406,7 +413,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                         )
                     ) {
                         Icon(
-                            painter = painterResource(id = R.drawable.erase),
+                            painter = painterResource(Res.drawable.erase),
                             contentDescription = "Eraser Tool",
                             modifier = Modifier.padding(6.dp)
                         )
@@ -424,7 +431,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                     ) {
 
                         Icon(
-                            painter = painterResource(id = R.drawable.lasso),
+                            painter = painterResource(Res.drawable.lasso),
                             contentDescription = "Lasso Tool",
                             modifier = Modifier.padding(8.dp)
                         )
@@ -435,7 +442,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                         onClick = { shouldOpenImagePicker = true }
                     ) {
                         Icon(
-                            painter = painterResource(id = R.drawable.image_add),
+                            painter = painterResource(Res.drawable.image_add),
                             contentDescription = "Insert Image",
                             tint = Color.Black,
                             modifier = Modifier.padding(6.dp)
@@ -481,7 +488,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                         )
                     ) {
                         Icon(
-                            painter = painterResource(id = R.drawable.more),
+                            painter = painterResource(Res.drawable.more),
                             contentDescription = "More Options",
                             modifier = Modifier.padding(6.dp)
                         )
@@ -508,7 +515,7 @@ fun NoteTakingScreen(viewModel: NoteViewModel, onNavigateHome: () -> Unit){
                 modifier = Modifier.size(64.dp)
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.parallel_notes_logo),
+                    painter = painterResource(Res.drawable.parallel_notes_logo),
                     contentDescription = "Go to Homepage",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.padding(8.dp)
@@ -2322,6 +2329,7 @@ fun DrawingCanvas(
 
     // Compose Text Element Overlay
     // Shared by the editor and the idle view — text elements must measure identically in both.
+    val tableFont = com.nvemuri.parallelnotes.utils.tableMonospace()
     val textElementTextStyle = androidx.compose.ui.text.TextStyle(
         color = Color.Black,
         fontSize = textElementFontSize,
@@ -2356,7 +2364,7 @@ fun DrawingCanvas(
                     .filter { com.nvemuri.parallelnotes.utils.isTableLine(it) }
                     .maxOfOrNull { line ->
                         textMeasurer.measure(
-                            com.nvemuri.parallelnotes.utils.buildMarkdownAnnotatedString(line),
+                            com.nvemuri.parallelnotes.utils.buildMarkdownAnnotatedString(line, tableFont),
                             textElementTextStyle,
                             softWrap = false
                         ).size.width
@@ -2508,6 +2516,7 @@ fun DrawingCanvas(
                         textStyle = textElementTextStyle,
                         // Carries the grey \command completion, if one applies at the cursor.
                         visualTransformation = com.nvemuri.parallelnotes.utils.MarkdownVisualTransformation(
+                            tableFont,
                             com.nvemuri.parallelnotes.utils.latexSuggestion(editingTextValue)
                         )
                     )
@@ -2517,7 +2526,7 @@ fun DrawingCanvas(
                     // the same style and modifiers, so exiting edit mode changes nothing visually
                     // and the measured height stays stable.
                     Text(
-                        text = com.nvemuri.parallelnotes.utils.buildMarkdownAnnotatedString(textEl.text),
+                        text = com.nvemuri.parallelnotes.utils.buildMarkdownAnnotatedString(textEl.text, tableFont),
                         modifier = Modifier
                             .fillMaxWidth()
                             .wrapContentHeight(unbounded = true)
@@ -2751,7 +2760,7 @@ fun ImportantPenMenu(viewModel: NoteViewModel) {
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(category.name, modifier = Modifier.weight(1f))
                     IconButton(onClick = { viewModel.deleteImportantCategory(category) }) {
-                        Icon(painterResource(id = R.drawable.erase), contentDescription = "Delete", modifier = Modifier.size(16.dp))
+                        Icon(painterResource(Res.drawable.erase), contentDescription = "Delete", modifier = Modifier.size(16.dp))
                     }
                 }
             }
