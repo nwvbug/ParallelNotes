@@ -14,7 +14,8 @@ either path changes the same files:
 - `~/agents/android` → `~/AndroidStudioProjects/PenTest` (this repo)
 - `~/agents/pipeline` → `~/Projects/ParallelNotes` (the pipeline repo)
 
-Keep detailed documentation there, not here, so there is only one guide to maintain.
+Keep detailed documentation in the pipeline repo's `AGENTS.md`, not here, so there is only one
+guide to maintain.
 
 ## Layout
 
