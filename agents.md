@@ -8,6 +8,12 @@ rules of engagement, app architecture (§5), canvas memory rules (§5.4), emulat
 (§5.8) and the multiplatform migration (§5.9). It is normally checked out at
 `~/Projects/ParallelNotes`; if it isn't there, ask the owner where it is.
 
+`~/agents/` holds symlinks to the working copies, not separate clones, so an edit through
+either path changes the same files:
+
+- `~/agents/android` → `~/AndroidStudioProjects/PenTest` (this repo)
+- `~/agents/pipeline` → `~/Projects/ParallelNotes` (the pipeline repo)
+
 Keep detailed documentation there, not here, so there is only one guide to maintain.
 
 ## Layout
